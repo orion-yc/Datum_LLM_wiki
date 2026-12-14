@@ -4,14 +4,58 @@ export class ApiError extends Error {
   constructor(message: string, public status: number) { super(message); }
 }
 
+const transientGatewayStatuses = new Set([408, 502, 503, 504, 520, 521, 522, 523, 524]);
+
+function waitForRetry(ms: number, signal?: AbortSignal | null) {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason); return; }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', abort);
+      resolve();
+    }, ms);
+    function abort() {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    }
+    signal?.addEventListener('abort', abort, { once: true });
+  });
+}
+
 export async function api<T = any>(path: string, options: RequestInit = {}): Promise<T> {
   const form = options.body instanceof FormData;
-  const response = await fetch(path, { ...options, headers: { ...(!form && options.body ? { 'Content-Type': 'application/json' } : {}), ...options.headers } });
+  const headers = new Headers(options.headers);
+  if (!form && options.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+  const retries = (options.method ?? 'GET').toUpperCase() === 'GET' ? 2 : 0;
+  for (let attempt = 0; ; attempt++) {
+    let response: Response;
+    try {
+      response = await fetch(path, { ...options, headers });
+    } catch (error) {
+      if (options.signal?.aborted || !(error instanceof TypeError)) throw error;
+      if (attempt >= retries) {
+        // Preserve TypeError for callers that handle an unconfirmed write or resume an upload.
+        throw new TypeError('网络连接暂时中断，请稍后重试。', { cause: error });
+      }
+      await waitForRetry(300 * 2 ** attempt, options.signal);
+      continue;
+    }
+    if (attempt < retries && transientGatewayStatuses.has(response.status)) {
+      void response.body?.cancel().catch(() => {});
+      await waitForRetry(300 * 2 ** attempt, options.signal);
+      continue;
+    }
+    return readResponse<T>(path, response, options);
+  }
+}
+
+async function readResponse<T>(path: string, response: Response, options: RequestInit): Promise<T> {
   const data = await response.json().catch(() => null);
+  options.signal?.throwIfAborted();
   if (response.status === 401 && !path.startsWith('/api/auth')) window.dispatchEvent(new Event('auth-expired'));
   if (data === null) {
+    const uploading = path.startsWith('/api/uploads') || path === '/api/sources/upload';
     throw new ApiError(response.status === 504 || response.status === 524
-      ? '上传或处理请求超时，请重试；已保存的分块会保留。'
+      ? (uploading ? '上传请求超时，请重试。已保存的分块会保留。' : '服务器响应超时，请稍后重试。')
       : `服务器响应异常（HTTP ${response.status}），请稍后重试。`, response.status);
   }
   if (!response.ok) {
@@ -27,14 +71,20 @@ export function useData<T>(path: string | null, revision = 0, poll = 0) {
   useEffect(() => {
     if (!path) { setData(null); setLoading(false); return; }
     const controller = new AbortController();
+    let timeout: number | undefined;
     setLoading(true); setError(''); setData(null);
     const load = async () => {
       try { const result = await api<T>(path, { signal: controller.signal }); if (!controller.signal.aborted) { setData(result); setError(''); } }
       catch (e) { if (!controller.signal.aborted) setError((e as Error).message); }
-      finally { if (!controller.signal.aborted) setLoading(false); }
+      finally {
+        if (!controller.signal.aborted) {
+          setLoading(false);
+          if (poll) timeout = window.setTimeout(load, poll);
+        }
+      }
     };
-    void load(); const interval = poll ? window.setInterval(load, poll) : undefined;
-    return () => { controller.abort(); if (interval) clearInterval(interval); };
+    void load();
+    return () => { controller.abort(); clearTimeout(timeout); };
   }, [path, revision, poll]);
   return { data, error, loading, setData };
 }

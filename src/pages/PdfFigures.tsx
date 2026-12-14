@@ -64,10 +64,11 @@ export const PdfFigures = memo(function PdfFigures({ sourceId, page, showOrigina
   </div>;
 });
 
-export function ImageOnlyPages({ first, last, sourceId }: { first: number; last: number; sourceId: string }) {
-  const [number, setNumber] = useState(first);
+export function ImageOnlyPages({ first, last, sourceId, initialPage }: { first: number; last: number; sourceId: string; initialPage?: number }) {
+  const start = initialPage && initialPage >= first && initialPage <= last ? initialPage : first;
+  const [number, setNumber] = useState(start);
   const page = Math.max(first, Math.min(last, number));
-  return <div className="pdf-image-pages">
+  return <div className="pdf-image-pages" id={`reader-page-${start}`}>
     <div className="chunk-caption"><h2>{first === last ? `第 ${first} 页` : `第 ${first}–${last} 页`}</h2>
       {first < last && <div className="pdf-image-navigation">
         <button type="button" className="text-button" disabled={page <= first} onClick={() => setNumber(page - 1)}>上一原页</button>

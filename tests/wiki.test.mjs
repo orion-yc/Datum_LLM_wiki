@@ -34,7 +34,7 @@ test('Wiki：跨资料草稿、原文校验、发布门槛、并发版本、反�
   assert.equal((await call('/api/wiki')).data.length, 0, '无效证据回滚正文和历史');
   let page = (await call('/api/wiki', 'POST', body('别名检索入口', a))).data;
   assert.equal(page._version, 1); assert.equal(page.status, 'draft'); assert.equal(page.citations[0].excerpt, a.chunks[0].content);
-  const duplicate = (await call('/api/wiki', 'POST', { title: '别名 检索入口', body: '', citations: [], related_ids: [] })).data;
+  const duplicate = (await call('/api/wiki', 'POST', { title: '别名 检索入口', system_id: page.system_id, body: '', citations: [], related_ids: [] })).data;
   const findings = (await call('/api/wiki/audit')).data.issues;
   assert.ok(findings.some(i => i.kind === 'duplicate-title')); assert.ok(findings.some(i => i.kind === 'missing-evidence')); assert.ok(findings.some(i => i.kind === 'empty-page'));
   assert.equal((await call(`/api/wiki/${duplicate.id}`, 'DELETE')).status, 200);
@@ -200,7 +200,7 @@ test('内容指纹：重命名与批量重复回滚、并发上传、v2 自动�
   const duplicateId = crypto.randomUUID();
   db.prepare("INSERT INTO sources(id,title,filename,type,size,status,created_at,updated_at) SELECT ?,title||'历史副本',filename,type,size,status,created_at,updated_at FROM sources WHERE id=?").run(duplicateId, a.id);
   await writeFile(join(server.dataDir, 'uploads', duplicateId), original);
-  db.exec("UPDATE config SET value='2' WHERE key='schema_version'; DROP TABLE wiki_links; DROP TABLE wiki_evidence; DROP TABLE wiki_history; DROP TABLE wiki_pages; DROP INDEX source_hash; ALTER TABLE sources DROP COLUMN content_hash;"); db.close();
+  db.exec("DROP TRIGGER IF EXISTS search_chunk_insert; DROP TRIGGER IF EXISTS search_chunk_update; DROP TRIGGER IF EXISTS search_chunk_delete; DROP TRIGGER IF EXISTS search_wiki_insert; DROP TRIGGER IF EXISTS search_wiki_update; DROP TRIGGER IF EXISTS search_wiki_delete; DROP TABLE IF EXISTS search_text; DROP TABLE IF EXISTS search_documents; DROP TABLE IF EXISTS search_dirty; UPDATE config SET value='2' WHERE key='schema_version'; DROP TABLE wiki_links; DROP TABLE wiki_evidence; DROP TABLE wiki_history; DROP TABLE wiki_pages; DROP INDEX source_hash; ALTER TABLE sources DROP COLUMN content_hash;"); db.close();
   await server.start(); assert.equal((await call('/api/wiki')).status, 200);
   assert.equal((await call('/api/wiki/audit')).data.issues.filter(i => i.kind === 'duplicate-source').length, 2);
   const renamed = new FormData(); renamed.append('files', new Blob([original]), '再次改名.md');
@@ -278,6 +278,149 @@ test('知识体系按来源归组、跨体系关联、批量移动回滚和持�
   assert.equal((await call('/api/wiki/' + x.id)).data.system_id, target.id);
   assert.equal((await call('/api/wiki/' + y.id)).data.related[0].system_id, target.id);
   assert.equal((await call('/api/wiki/' + cross.id)).data.system_id, target.id);
+});
+
+test('删除体系先核对影响，保留知识页、书籍目录与原文', async t => {
+  const { server, call, upload } = await fixture(t);
+  const text = '# 第一章\n第一章的原文证据。';
+  const source = await upload('目录保留.md', text);
+  const draft = (await call('/api/wiki', 'POST', body('章节笔记', source))).data;
+  const published = await call('/api/wiki/' + draft.id + '/state', 'POST', {
+    _version: draft._version, status: 'published',
+  });
+  assert.equal(published.status, 200, JSON.stringify(published.data));
+  const bookPath = '/api/wiki/book/' + source.id;
+  const proposed = (await call(bookPath)).data;
+  const confirmed = await call(bookPath, 'POST', {
+    action: 'confirm', version: proposed.version, system_id: draft.system_id,
+    entries: [{ title: '第一章', first: 1, level: 1, reuse_id: draft.id }],
+  });
+  assert.equal(confirmed.status, 200, JSON.stringify(confirmed.data));
+
+  const path = '/api/wiki/systems/' + draft.system_id;
+  const preview = await call(path + '/delete-impact');
+  assert.equal(preview.status, 200);
+  assert.equal(preview.data.pages, 1);
+  assert.equal(preview.data.books, 1);
+  assert.equal(preview.data.active_books, 0);
+  const invite = (await call('/api/team/invitations', 'POST', { role: 'editor' })).data;
+  const joined = await fetch(server.base + '/api/auth/join', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: invite.token, username: 'system-editor', name: '体系编辑者', password: 'wiki-test-password' }),
+  });
+  assert.equal(joined.status, 201);
+  const editor = { auth: false, headers: { cookie: joined.headers.get('set-cookie').split(';')[0] } };
+  assert.equal((await server.request(path + '/delete-impact', editor)).status, 403);
+  assert.equal((await server.request(path, { ...editor, method: 'DELETE', body: { pages: 1, books: 1 } })).status, 403);
+
+  const extra = (await call('/api/wiki', 'POST', body('补充笔记', source, {
+    system_id: draft.system_id, related_ids: [draft.id],
+  }))).data;
+  assert.equal((await call(path, 'DELETE', { pages: preview.data.pages, books: preview.data.books })).status, 409);
+  assert.equal((await call('/api/wiki/' + extra.id)).data.system_id, draft.system_id);
+  const removed = await call(path, 'DELETE', { pages: 2, books: 1 });
+  assert.equal(removed.status, 200, JSON.stringify(removed.data));
+  assert.ok(!(await call('/api/wiki/systems')).data.some(system => system.id === draft.system_id));
+  const preserved = (await call('/api/wiki/' + draft.id)).data;
+  assert.equal(preserved.system_id, null);
+  assert.equal(preserved.status, 'published');
+  assert.equal(preserved._version, published.data._version + 1);
+  assert.equal(preserved.body, published.data.body);
+  assert.deepEqual(preserved.citations, published.data.citations);
+  assert.equal(preserved.backlinks[0].id, extra.id);
+
+  const history = (await call('/api/wiki/' + extra.id + '/history')).data;
+  assert.equal(history[0].snapshot.system_id, null);
+  const restored = await call('/api/wiki/' + extra.id + '/restore', 'POST', {
+    _version: history[0].version, history_id: history.at(-1).id,
+  });
+  assert.equal(restored.status, 200, JSON.stringify(restored.data));
+  assert.equal(restored.data.system_id, null);
+  const directory = (await call('/api/wiki/systems/unassigned/books')).data.find(book => book.source_id === source.id);
+  assert.equal(directory.entries[0].wiki_id, draft.id);
+  const plan = (await call(bookPath)).data;
+  assert.equal(plan.confirmed, true);
+  assert.equal(plan.system_id, null);
+  assert.equal(plan.entries[0].id, confirmed.data.entries[0].id);
+  const original = await fetch(server.base + '/api/sources/' + source.id + '/file', {
+    headers: { cookie: server.getCookie() },
+  });
+  assert.equal(original.status, 200);
+  assert.equal(await original.text(), text);
+});
+
+test('Wiki 批量发布先预检，再发布合格的当前版本并保留历史', async t => {
+  const { server, call, upload } = await fixture(t);
+  const source = await upload('批量核对.md', '# 关键步骤\n这里记录了步骤的原文依据。');
+  const add = async (title, extra) => {
+    const result = await call('/api/wiki', 'POST', body(title, source, extra));
+    assert.equal(result.status, 201, JSON.stringify(result.data));
+    return result.data;
+  };
+  const ready = await add('可发布知识页');
+  const invalid = await add('引用有误的知识页', { body: '引用尚需核对。[99]' });
+  const revised = await add('待修改知识页');
+  const discussed = await add('讨论中的知识页');
+  const pages = [ready, invalid, revised, discussed];
+  const payload = {
+    ids: pages.map(page => page.id),
+    versions: Object.fromEntries(pages.map(page => [page.id, page._version])),
+  };
+  const path = '/api/wiki/batch-publish';
+  const preview = await call(path, 'POST', { ...payload, preview: true });
+  assert.equal(preview.status, 200, JSON.stringify(preview.data));
+  assert.deepEqual(preview.data.ready, [ready.id, revised.id, discussed.id]);
+  assert.deepEqual(preview.data.blocked.map(issue => issue.id), [invalid.id]);
+  assert.match(preview.data.blocked[0].reason, /引用/);
+  for (const page of pages) {
+    const current = (await call('/api/wiki/' + page.id)).data;
+    assert.equal(current.status, 'draft');
+    assert.equal(current._version, page._version);
+  }
+
+  const updated = await call('/api/wiki/' + revised.id, 'PUT', { ...revised, summary: '预检后更新了摘要。' });
+  assert.equal(updated.status, 200);
+  assert.equal((await call('/api/comments', 'POST', {
+    kind: 'wiki', target_id: discussed.id, content: '预检后还有一条内容待核对。',
+  })).status, 201);
+
+  const publishAs = async role => {
+    const invite = (await call('/api/team/invitations', 'POST', { role })).data;
+    const joined = await fetch(server.base + '/api/auth/join', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: invite.token, username: 'publish-' + role, name: role, password: 'wiki-test-password' }),
+    });
+    assert.equal(joined.status, 201);
+    return data => server.request(path, {
+      auth: false, method: 'POST', body: data, headers: { cookie: joined.headers.get('set-cookie').split(';')[0] },
+    });
+  };
+  const asViewer = await publishAs('viewer');
+  assert.equal((await asViewer({ ...payload, preview: true })).status, 403);
+  assert.equal((await asViewer(payload)).status, 403);
+  const asEditor = await publishAs('editor');
+  const result = await asEditor(payload);
+  assert.equal(result.status, 200, JSON.stringify(result.data));
+  assert.deepEqual(result.data.published, [ready.id]);
+  const blocked = new Map(result.data.blocked.map(issue => [issue.id, issue.reason]));
+  assert.equal(blocked.size, 3);
+  assert.match(blocked.get(invalid.id), /引用/);
+  assert.match(blocked.get(revised.id), /更新/);
+  assert.match(blocked.get(discussed.id), /讨论/);
+  for (const page of [invalid, revised, discussed])
+    assert.equal((await call('/api/wiki/' + page.id)).data.status, 'draft');
+  const detail = (await call('/api/wiki/' + ready.id)).data;
+  assert.equal(detail.status, 'published');
+  assert.equal(detail._version, ready._version + 1);
+  const history = (await call('/api/wiki/' + ready.id + '/history')).data;
+  assert.equal(history[0].snapshot.status, 'published');
+  assert.equal(history[0].version, detail._version);
+  const retry = await asEditor({ ids: [ready.id], versions: { [ready.id]: detail._version } });
+  assert.deepEqual(retry.data.published, []);
+  assert.match(retry.data.blocked[0].reason, /已发布/);
+  assert.equal((await call('/api/wiki/' + ready.id)).data._version, detail._version);
 });
 
 test('旧 Wiki 迁移只按唯一来源归组，保留链接与已核对页面', async t => {
@@ -492,4 +635,73 @@ test('论文精读生成一篇可编辑中文导读，方法、实验与局限�
   const saved=await call('/api/wiki','POST',proposal.data);
   assert.equal(saved.status,201);
   assert.equal(saved.data.citations.length,32);
+});
+
+test('Wiki 质量检查按体系和书籍目录定位同名冲突', async t => {
+  const { server, call, upload } = await fixture(t);
+  const source = await upload('成像教程.md', '# 第一章 采样\n## 小结\n采样的定义。\n# 第二章 滤波\n## 小结\n滤波的定义。');
+  const system = (await call('/api/wiki/systems','POST',{title:'图像处理'})).data;
+  const otherSystem = (await call('/api/wiki/systems','POST',{title:'计算机视觉'})).data;
+  const add = async (title, system_id, extra = {}) => {
+    const result = await call('/api/wiki','POST',body(title,source,{system_id,...extra}));
+    assert.equal(result.status,201,JSON.stringify(result.data));
+    return result.data;
+  };
+  const first = await add('小结',system.id);
+  const second = await add('小结',system.id);
+  const third = await add('小结',system.id);
+  const db = new DatabaseSync(join(server.dataDir,'knowledge.sqlite'),{timeout:3000});
+  try {
+    const outline = [
+      {id:'chapter1',title:'第一章 采样',first:1,last:2,level:1},
+      {id:'summary1',title:'小结',first:2,last:2,level:2,wiki_id:first.id},
+      {id:'summary2',title:'小结',first:2,last:2,level:2,wiki_id:third.id},
+      {id:'chapter2',title:'第二章 滤波',first:3,last:4,level:1},
+      {id:'summary3',title:'小结',first:4,last:4,level:2,wiki_id:second.id}
+    ];
+    db.prepare('INSERT INTO wiki_book_plans(source_id,system_id,version,outline) VALUES(?,?,1,?)')
+      .run(source.id,system.id,JSON.stringify(outline));
+  } finally {
+    db.close();
+  }
+  const left = await add('ＤＦＴ',system.id);
+  const right = await add('d f t',system.id);
+  const independent = await add('DFT',otherSystem.id);
+  const missing = await add('待补证据',otherSystem.id,{body:'',citations:[]});
+  const { issues } = (await call('/api/wiki/audit')).data;
+  const pageIssues = (page, kind) => issues.filter(i => i.path === '/wiki/' + page.id && i.kind === kind);
+  const collisions = pageIssues(first,'duplicate-title').flatMap(i => i.related);
+  assert.ok(collisions.some(i => i.id === third.id && i.context?.includes('第一章')));
+  assert.ok(!collisions.some(i => i.id === second.id));
+  assert.deepEqual(pageIssues(second,'duplicate-title'),[]);
+  assert.deepEqual(pageIssues(independent,'duplicate-title'),[]);
+  assert.ok(pageIssues(left,'duplicate-title').flatMap(i => i.related).some(i => i.id === right.id));
+  assert.equal(pageIssues(missing,'missing-evidence')[0].system_id,otherSystem.id);
+  const firstNonHigh = issues.findIndex(i => i.severity !== 'high');
+  assert.ok(firstNonHigh > 0);
+  assert.ok(issues.slice(firstNonHigh).every(i => i.severity !== 'high'));
+});
+
+test('Wiki 摘要保留版本与体系，全文索引随正文编辑和删除更新', async t => {
+  const { server, call, upload } = await fixture(t);
+  const source = await upload('检索资料.md', '# 课堂\n页内讨论熵值和蓝鲸。');
+  let page = (await call('/api/wiki', 'POST', body('索引入口', source, {
+    body: '原来的深海主题。[1]',
+  }))).data;
+  const query = term => '/api/search?q=' + encodeURIComponent(term);
+  assert.ok((await call(query('蓝鲸'))).data.chunks.some(chunk => chunk.source_id === source.id));
+  assert.ok((await call(query('深海'))).data.wiki.some(row => row.id === page.id));
+  page = (await call('/api/wiki/' + page.id, 'PUT', { ...page, body: '改为讨论雪豹。[1]' })).data;
+  assert.ok(!(await call(query('深海'))).data.wiki.some(row => row.id === page.id));
+  assert.ok((await call(query('雪豹'))).data.wiki.some(row => row.id === page.id));
+  const listings = (await call('/api/wiki?view=summary&system=' + page.system_id)).data;
+  assert.equal(listings.length, 1);
+  assert.equal(listings[0]._version, page._version);
+  assert.equal(listings[0].body, undefined);
+  assert.equal((await call('/api/wiki/systems/counts')).data.find(row => row.id === page.system_id)?.pages, 1);
+  assert.deepEqual((await call('/api/wiki?view=summary&system=unassigned')).data, []);
+  await server.restart();
+  assert.ok((await call(query('雪豹'))).data.wiki.some(row => row.id === page.id));
+  assert.equal((await call('/api/wiki/' + page.id, 'DELETE', { _version: page._version })).status, 200);
+  assert.ok(!(await call(query('雪豹'))).data.wiki.some(row => row.id === page.id));
 });

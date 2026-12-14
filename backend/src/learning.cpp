@@ -193,23 +193,51 @@ static Obj selectionLink(Obj row) {
   return row;
 }
 
-static Obj sourceDetail(Database &db, const QString &id, const QString &chunkId = {}, const QString &endChunk = {}) {
+static Obj sourceStatus(Database &db, const QString &id) {
+  auto row = db.one("SELECT id,type,status,progress,error,parse_revision FROM sources WHERE id=?", {id});
+  require(!row.isEmpty(), 404, "内容不存在或已被删除。");
+  if (str(row, "type") == "pdf")
+    row["ai_parse"] = db.one("SELECT id,status,first_page,last_page,completed_pages FROM pdf_parse_jobs "
+                            "WHERE source_id=? ORDER BY created_at DESC,id DESC LIMIT 1", {id});
+  return row;
+}
+static Obj sourceDetail(Database &db, const QString &id, const QString &chunkId,
+                        const QString &endChunk, int readerPage) {
   auto s = db.must("sources", id);
-  auto chunks = db.all("SELECT * FROM chunks WHERE source_id=? AND active=1 ORDER BY page,position", {id});
+  Obj firstAnchor, lastAnchor;
   if (!chunkId.isEmpty()) {
-    auto historical = db.must("chunks", chunkId);
-    require(str(historical, "source_id") == id, 400, "引用片段不属于这份资料。");
-    if (!endChunk.isEmpty()) {
-      auto last = db.must("chunks", endChunk);
-      require(str(last, "source_id") == id, 400, "引用片段不属于这份资料。");
-      if (historical["active"].toInt() == 0 || last["active"].toInt() == 0)
-        for (auto v : db.all("SELECT * FROM chunks WHERE source_id=? AND active=0 AND page BETWEEN ? AND ? "
-                             "AND parse_job_id IN (?,?) ORDER BY page,position,id",
-                             {id, historical["page"].toInt(), last["page"].toInt(),
-                              str(historical,"parse_job_id"), str(last,"parse_job_id")}))
-          chunks.append(v);
-    } else if (historical["active"].toInt() == 0)
-      chunks.append(historical);
+    firstAnchor = db.must("chunks", chunkId);
+    require(str(firstAnchor, "source_id") == id, 400, "引用片段不属于这份资料。");
+  }
+  if (!endChunk.isEmpty() && !firstAnchor.isEmpty()) {
+    lastAnchor = db.must("chunks", endChunk);
+    require(str(lastAnchor, "source_id") == id, 400, "引用片段不属于这份资料。");
+  }
+  QString sql = "SELECT * FROM chunks WHERE source_id=? AND active=1";
+  QVariantList args{id};
+  if (readerPage > 0) {
+    constexpr int windowSize = 24;
+    const int total = s["pages"].toInt();
+    const int anchor = qBound(1, firstAnchor["page"].toInt(readerPage), qMax(1, total));
+    const int first = (anchor - 1) / windowSize * windowSize + 1;
+    const int last = qMin(total, qMax(first + windowSize - 1, lastAnchor["page"].toInt()));
+    sql += " AND page BETWEEN ? AND ?";
+    args << first << last;
+    s["window"] = Obj{{"first", first}, {"last", last}};
+    auto directory = db.all("SELECT id,page,heading FROM (SELECT id,page,heading,"
+                            "row_number() OVER (PARTITION BY page ORDER BY position,id) n "
+                            "FROM chunks WHERE source_id=? AND active=1) WHERE n=1 ORDER BY page", {id});
+    s["directory"] = directory;
+  }
+  auto chunks = db.all(sql + " ORDER BY page,position,id", args);
+  if (!lastAnchor.isEmpty() && (firstAnchor["active"].toInt() == 0 || lastAnchor["active"].toInt() == 0)) {
+    for (auto v : db.all("SELECT * FROM chunks WHERE source_id=? AND active=0 AND page BETWEEN ? AND ? "
+                         "AND parse_job_id IN (?,?) ORDER BY page,position,id",
+                         {id, firstAnchor["page"].toInt(), lastAnchor["page"].toInt(),
+                          str(firstAnchor,"parse_job_id"), str(lastAnchor,"parse_job_id")}))
+      chunks.append(v);
+  } else if (lastAnchor.isEmpty() && !firstAnchor.isEmpty() && firstAnchor["active"].toInt() == 0) {
+    chunks.append(firstAnchor);
   }
   s["chunks"] = chunks;
   Arr notes;
@@ -374,7 +402,13 @@ bool learningRoutes(Context &c) {
       return true;
     }
     if (p.size() == 3 && c.method("GET")) {
-      c.json(sourceDetail(db, id, qs(c.req.get_param_value("chunk")), qs(c.req.get_param_value("end_chunk"))));
+      const auto readerPage = qs(c.req.get_param_value("reader_page")).toInt();
+      c.json(sourceDetail(db, id, qs(c.req.get_param_value("chunk")),
+                          qs(c.req.get_param_value("end_chunk")), readerPage));
+      return true;
+    }
+    if (p.size() == 4 && p[3] == "status" && c.method("GET")) {
+      c.json(sourceStatus(db, id));
       return true;
     }
     if (p.size() == 4 && p[3] == "knowledge-links" && c.method("POST")) {

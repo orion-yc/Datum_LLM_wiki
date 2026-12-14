@@ -2,10 +2,13 @@ import { BookBreadcrumb, BookPageTurns, useBookPosition } from './BookReading';
 import WikiRewriteDialog from './WikiRewriteDialog';
 import { wikiSectionAt, type RewriteTarget } from '../wikiRewriteRange';
 import WikiSelectionQuestion from './WikiSelectionQuestion';
+import WikiQualityReview from './WikiQualityReview';
+import WikiBatchPublish from './WikiBatchPublish';
 import { MathText } from '../MathText';
 import { useEffect, useRef, useState } from 'react';
 import { PdfFigures } from './PdfFigures';
 import WikiSystemPicker, { type SystemChoice } from './WikiSystemPicker';
+import WikiSystemDelete from './WikiSystemDelete';
 import { BookDirectory, bookPageLink, type BookDirectoryData } from './BookDirectory';
 import './BookHome.css';
 import WholeStudy from './WholeStudy';
@@ -13,7 +16,7 @@ import { ProjectBacklinks } from './Projects';
 import { ArrowLeft, ArrowUpRight, BookOpen, CheckCircle2, Download, FileText, History, Link2, Plus, Search, ShieldCheck, Sparkles } from 'lucide-react';
 import { api, navigate, post, put, remove, useData, formatDate } from '../api';
 import { Badge, Button, Confirm, Empty, ErrorBox, Field, Loading, Modal, Notice, PageTitle, RichText, useApp } from '../ui';
-import { CATEGORIES, type Source, type SourceDetail, type WikiAudit, type WikiEvidence, type WikiHistory, type WikiSystem, type WikiPage } from '../types';
+import { CATEGORIES, type Source, type SourceDetail, type WikiEvidence, type WikiHistory, type WikiSystem, type WikiPage, type WikiPageSummary } from '../types';
 import { Collaboration } from './Team';
 
 const KINDS = { concept: '概念', method: '方法与实践', overview: '主题综述' };
@@ -41,7 +44,7 @@ function EvidencePicker({ existing, onPick, onClose }: { existing: WikiEvidence[
 }
 
 function WikiEditor({ initial, initialPreview = false, onClose }: { initial: WikiPage; initialPreview?: boolean; onClose: () => void }) {
-  const { refresh, notify } = useApp(); const { data: pages } = useData<WikiPage[]>('/api/wiki');
+  const { refresh, notify } = useApp(); const { data: pages } = useData<WikiPageSummary[]>('/api/wiki?view=summary');
   const { data: systems } = useData<WikiSystem[]>('/api/wiki/systems');
   const [pendingSystem, setPendingSystem] = useState(false);
   const [draft, setDraft] = useState(initial), [tags, setTags] = useState(initial.tags.join('，')), [busy, setBusy] = useState(false), [error, setError] = useState(''), [picker, setPicker] = useState(false), [preview, setPreview] = useState(initialPreview), [discard, setDiscard] = useState(false), [dirty, setDirty] = useState(Boolean(initial.generation_mode));
@@ -130,7 +133,7 @@ function WikiHistoryDialog({ page, onClose }: { page: WikiPage; onClose: () => v
 function WikiDetail({ id }: { id: string }) {
   const { revision, refresh, notify, canEdit, isAdmin } = useApp(); const { data: page, loading, error } = useData<WikiPage>(`/api/wiki/${id}`, revision);
   const { data: systems } = useData<WikiSystem[]>('/api/wiki/systems', revision);
-  const position = useBookPosition(id, page?.system_id);
+  const position = useBookPosition(id, page ? (page.system_id ?? null) : undefined);
   const systemTitle = (systemId?: string | null) => !systemId ? '待归类' : systems?.find(s => s.id === systemId)?.title || '知识体系';
   const [edit, setEdit] = useState(false), [history, setHistory] = useState(false), [transition, setTransition] = useState<'draft' | 'published' | null>(null), [deleting, setDeleting] = useState(false), [busy, setBusy] = useState(false);
   const [rewrite, setRewrite] = useState<{ page: WikiPage; target: RewriteTarget } | null>(null);
@@ -164,40 +167,68 @@ function BookDirectoryPlaceholder() {
   </div>;
 }
 
-export default function Wiki({ id, sourceId, systemKey, bookKey, cardsView }: { id?: string; sourceId?: string | null; systemKey?: string | null; bookKey?: string | null; cardsView?: boolean }) {
-  const { revision, refresh, canEdit, isAdmin, notify } = useApp(); const { data: pages, loading, error } = useData<WikiPage[]>('/api/wiki', revision); const { data: audit, error: auditError } = useData<WikiAudit>('/api/wiki/audit', revision);
-  const [tab, setTab] = useState('pages'), [search, setSearch] = useState(''), [status, setStatus] = useState('all'), [newOpen, setNewOpen] = useState(false), [manual, setManual] = useState(false);
+export default function Wiki({ id, sourceId, systemKey, bookKey, cardsView, auditView }: { id?: string; sourceId?: string | null; systemKey?: string | null; bookKey?: string | null; cardsView?: boolean; auditView?: boolean }) {
+  const { revision, refresh, canEdit, isAdmin, notify } = useApp();
+  const cardBatchSize = 48;
+  const [cardLimit, setCardLimit] = useState(cardBatchSize);
+  const tab = auditView ? 'audit' : 'pages';
+  const [search, setSearch] = useState(''), [status, setStatus] = useState('all'), [newOpen, setNewOpen] = useState(false), [manual, setManual] = useState(false);
   const [batch, setBatch] = useState(false), [chosen, setChosen] = useState(new Set<string>());
-  const [snapshot, setSnapshot] = useState<WikiPage[]>([]), [deleteError, setDeleteError] = useState(''), [deleting, setDeleting] = useState(false);
+  const [publishSnapshot, setPublishSnapshot] = useState<WikiPageSummary[]>([]);
+  const [snapshot, setSnapshot] = useState<WikiPageSummary[]>([]), [deleteError, setDeleteError] = useState(''), [deleting, setDeleting] = useState(false);
   const { data: systems, loading: systemLoading, error: systemError } = useData<{ id: string; title: string }[]>('/api/wiki/systems', revision);
   const [systemForm, setSystemForm] = useState<'new' | 'rename' | null>(null), [name, setName] = useState(''), [systemBusy, setSystemBusy] = useState(false), [systemMessage, setSystemMessage] = useState('');
+  const [systemDeleteSelection, setSystemDeleteSelection] = useState<WikiSystem[]>([]);
+  const [systemBatch, setSystemBatch] = useState(false);
+  const [chosenSystems, setChosenSystems] = useState(new Set<string>());
+  const selectedSystems = systems?.filter(row => chosenSystems.has(row.id)) ?? [];
   const [moving, setMoving] = useState(false), [target, setTarget] = useState('');
+  const moveTargets = [...(systems || []), { id: 'unassigned', title: '待归类' }].map(row => ({
+    ...row,
+    alreadyThere: snapshot.length > 0 && snapshot.every(page => (page.system_id || 'unassigned') === row.id),
+  }));
+  const canMove = Boolean(moveTargets.find(row => row.id === target && !row.alreadyThere));
   const system = systems?.find(row => row.id === systemKey);
   const currentSystem = systemKey === 'unassigned' ? null : system?.id;
   const title = systemKey === 'all' ? '全部知识页' : system?.title || '待归类';
   const folders = !systemKey;
-  const isNamedSystem = Boolean(systemKey && systemKey !== 'all' && systemKey !== 'unassigned');
+  const hasDirectoryScope = Boolean(systemKey && systemKey !== 'all');
   const {data: books, error: booksError} = useData<BookDirectoryData[]>(
-    isNamedSystem && !id ? '/api/wiki/systems/' + encodeURIComponent(systemKey!) + '/books' : null, revision);
+    hasDirectoryScope && !id ? '/api/wiki/systems/' + encodeURIComponent(systemKey!) + '/books' : null, revision);
   const book = books?.find(row => row.source_id === bookKey) ?? (books?.length === 1 ? books[0] : undefined);
-  const hasBooks = Boolean(isNamedSystem && books?.length);
-  const loadingBooks = isNamedSystem && !books && !booksError;
+  const hasBooks = Boolean(hasDirectoryScope && books?.length);
+  const loadingBooks = hasDirectoryScope && !books && !booksError;
   const directoryView = hasBooks && !cardsView;
   const showCardTools = !folders && !directoryView && !loadingBooks && !booksError;
+  const { data: pages, loading, error } = useData<WikiPageSummary[]>(
+    !id && !auditView && showCardTools ? `/api/wiki?view=summary&system=${encodeURIComponent(systemKey!)}` : null, revision);
+  const { data: systemCounts, loading: countsLoading, error: countsError } =
+    useData<{ id: string; pages: number }[]>(!id && !auditView && folders ? '/api/wiki/systems/counts' : null, revision);
+  useEffect(() => { setCardLimit(cardBatchSize); }, [search, status, systemKey, bookKey, cardsView]);
+
   function openBookView(source?: string, cards = false) {
     if (!systemKey) return;
     exitBatch();
-    setTab('pages');
     const query = new URLSearchParams({system:systemKey});
     if (source) query.set('book',source);
     if (cards) query.set('view','cards');
     navigate('/wiki?' + query.toString());
   }
+  function openAudit() {
+    exitBatch();
+    const query = new URLSearchParams({ audit: '1' });
+    if (systemKey) query.set('system', systemKey);
+    if (bookKey) query.set('book', bookKey);
+    if (cardsView) query.set('view', 'cards');
+    navigate('/wiki?' + query.toString());
+  }
   const [bookSource, setBookSource] = useState<string | null>(null);
   useEffect(() => {
     setChosen(new Set()); setBatch(false); setSnapshot([]); setMoving(false);
-    setSearch(''); setStatus('all'); setSystemForm(null); setTab('pages');
-  }, [systemKey]);
+    setPublishSnapshot([]);
+    setSearch(''); setStatus('all'); setSystemForm(null); setSystemDeleteSelection([]);
+    setSystemBatch(false); setChosenSystems(new Set());
+  }, [id, systemKey, tab]);
   async function saveSystem(e: React.FormEvent) {
     e.preventDefault(); setSystemBusy(true); setSystemMessage('');
     try {
@@ -209,6 +240,7 @@ export default function Wiki({ id, sourceId, systemKey, bookKey, cardsView }: { 
     finally { setSystemBusy(false); }
   }
   async function moveSelected() {
+    if (!canMove || deleting) return;
     setDeleting(true); setDeleteError('');
     try {
       await post('/api/wiki/batch-move', {
@@ -221,6 +253,7 @@ export default function Wiki({ id, sourceId, systemKey, bookKey, cardsView }: { 
   }
   function exitBatch() {
     setBatch(false); setChosen(new Set()); setSnapshot([]); setDeleteError(''); setMoving(false);
+    setPublishSnapshot([]);
   }
   async function deleteSelected() {
     setDeleting(true); setDeleteError('');
@@ -234,21 +267,18 @@ export default function Wiki({ id, sourceId, systemKey, bookKey, cardsView }: { 
   }
   useEffect(() => { if (sourceId && canEdit) setNewOpen(true); }, [sourceId, canEdit]);
   if (id) return <WikiDetail key={id} id={id} />;
-  const counts = new Map<string, number>();
-  for (const page of pages || []) {
-    const key = page.system_id || 'unassigned';
-    counts.set(key, (counts.get(key) || 0) + 1);
-  }
+  const counts = new Map(systemCounts?.map(row => [row.id, row.pages]));
   const nameSystem = (mode: 'new' | 'rename') => { setName(mode === 'rename' ? system?.title || '' : ''); setSystemMessage(''); setSystemForm(mode); };
   const openSystem = (key: string) => navigate(`/wiki?system=${encodeURIComponent(key)}`);
-  const scoped = pages?.filter(p => systemKey === 'all' || (p.system_id || 'unassigned') === systemKey);
+  const scoped = pages;
   const bookIds = bookKey && book && (books?.length || 0) > 1 ? new Set(book.entries.map(entry => entry.wiki_id)) : null;
   const cardPages = bookIds ? scoped?.filter(page => bookIds.has(page.id)) : scoped;
   const filtered = cardPages?.filter(p => (status === 'all' || status === p.status) && (p.title + p.summary + p.tags.join(' ')).toLowerCase().includes(search.toLowerCase()));
   const eligible = (filtered || []).filter(page => isAdmin || page.status === 'draft');
   const selected = eligible.filter(page => chosen.has(page.id));
+  const selectedDrafts = selected.filter(page => page.status === 'draft');
   const all = eligible.length > 0 && selected.length === eligible.length;
-  function toggle(page: WikiPage) {
+  function toggle(page: WikiPageSummary) {
     setChosen(old => { const next = new Set(old); if (next.has(page.id)) next.delete(page.id); else next.add(page.id); return next; });
   }
   if (systemKey && systemKey !== 'all' && systemKey !== 'unassigned' && !system) {
@@ -258,24 +288,60 @@ export default function Wiki({ id, sourceId, systemKey, bookKey, cardsView }: { 
   return <>{!folders && <button className="back-link" onClick={() => bookKey && (books?.length || 0) > 1 ? openBookView() : navigate('/wiki')}><ArrowLeft size={15} />{bookKey && (books?.length || 0) > 1 ? '返回本体系书目' : '返回体系目录'}</button>}<PageTitle eyebrow="FROM SOURCES TO UNDERSTANDING" title={folders ? '知识 Wiki' : book?.title || title} description={folders ? '按知识体系浏览，沿关联知识页继续学习。' : `共 ${cardPages?.length || 0} 篇知识页`} action={canEdit ? <div className="button-row"><Button variant="secondary" onClick={() => setManual(true)}><Plus size={16} />手动建立知识页</Button><Button onClick={() => setNewOpen(true)}><Sparkles size={16} />从资料整理</Button></div> : undefined} /><div className="research-tabs"><div className="tabs">{hasBooks ? <>
       <button className={tab === 'pages' && directoryView ? 'active' : ''} onClick={() => openBookView(bookKey || undefined)}>章节目录</button>
       <button className={tab === 'pages' && cardsView ? 'active' : ''} onClick={() => openBookView(bookKey || undefined,true)}>知识卡片</button>
-    </> : <button className={tab === 'pages' ? 'active' : ''} onClick={() => setTab('pages')}>知识目录</button>}<button className={tab === 'audit' ? 'active' : ''} onClick={() => { exitBatch(); setTab('audit'); }}>质量检查{Boolean(audit?.issues.length) && <span>{audit?.issues.length}</span>}</button></div>{tab === 'pages' && showCardTools && <><div className="input-icon"><Search size={16} /><input aria-label="筛选 Wiki 知识页" value={search} onChange={e => { setChosen(new Set()); setSearch(e.target.value); }} placeholder="搜索主题、摘要或标签…" /></div><select className="wiki-status-filter" aria-label="Wiki 发布状态" value={status} onChange={e => { setChosen(new Set()); setStatus(e.target.value); }}><option value="all">全部状态</option><option value="draft">整理中的草稿</option><option value="published">已核对发布</option></select>{canEdit && <Button variant="secondary" onClick={() => batch ? exitBatch() : setBatch(true)}>{batch ? '取消批量选择' : '批量管理'}</Button>}</>}{tab === 'pages' && !folders && system && canEdit && <Button variant="ghost" onClick={() => nameSystem('rename')}>重命名体系</Button>}{tab === 'audit' && <Button variant="secondary" onClick={refresh}>重新检查</Button>}</div>
+    </> : <button className={tab === 'pages' ? 'active' : ''} onClick={() => systemKey ? openBookView() : navigate('/wiki')}>知识目录</button>}
+      <button className={tab === 'audit' ? 'active' : ''} onClick={openAudit}>质量检查</button></div>{tab === 'pages' && showCardTools && <><div className="input-icon"><Search size={16} /><input aria-label="筛选 Wiki 知识页" value={search} onChange={e => { setChosen(new Set()); setSearch(e.target.value); }} placeholder="搜索主题、摘要或标签…" /></div><select className="wiki-status-filter" aria-label="Wiki 发布状态" value={status} onChange={e => { setChosen(new Set()); setStatus(e.target.value); }}><option value="all">全部状态</option><option value="draft">整理中的草稿</option><option value="published">已核对发布</option></select>{canEdit && <Button variant="secondary" onClick={() => batch ? exitBatch() : setBatch(true)}>{batch ? '取消批量选择' : '批量管理'}</Button>}</>}{tab === 'pages' && system && canEdit && <Button variant="ghost" onClick={() => nameSystem('rename')}>重命名体系</Button>}
+      {tab === 'pages' && system && isAdmin && <Button variant="ghost" onClick={() => setSystemDeleteSelection([system])}>删除体系</Button>}
+    </div>
     {tab === 'pages' && showCardTools && batch && canEdit && <div className="wiki-selection-bar">
       <label><input type="checkbox" checked={all} disabled={!eligible.length} onChange={() => setChosen(all ? new Set() : new Set(eligible.map(p => p.id)))} />全选筛选结果</label>
       <span className="muted small">已选 {selected.length} 篇{!isAdmin && ' · 可管理草稿'}</span>
+      <Button disabled={!selectedDrafts.length} onClick={() => setPublishSnapshot(selectedDrafts)}>
+        <CheckCircle2 size={16} />批量核对并发布
+      </Button>
       <Button variant="secondary" disabled={!selected.length} onClick={() => { setMoving(true); setTarget(''); setSnapshot(selected); setDeleteError(''); }}>移入体系</Button>
       <Button variant="danger" disabled={!selected.length} onClick={() => { setMoving(false); setSnapshot(selected); setDeleteError(''); }}>删除所选知识页</Button>
     </div>}
     {bookSource && <NewWiki sourceId={bookSource} initialSystem={currentSystem} onClose={() => {setBookSource(null); refresh();}} />}
+    {tab === 'pages' && !!publishSnapshot.length && <WikiBatchPublish pages={publishSnapshot} onClose={(published, refreshNeeded) => {
+      setPublishSnapshot([]);
+      if (published) exitBatch();
+      if (refreshNeeded) refresh();
+    }} />}
     {error && <ErrorBox message={error} retry={refresh} />}{tab === 'pages' ? folders ? <section>
       <div className="wiki-systems-heading"><h2>知识体系</h2><div className="button-row">
-        <Button variant="ghost" onClick={() => openSystem('all')}>全部知识页</Button>
-        {canEdit && <Button variant="secondary" onClick={() => nameSystem('new')}><Plus size={15} />新建体系</Button>}
+        {systemBatch ? <Button variant="secondary" onClick={() => { setSystemBatch(false); setChosenSystems(new Set()); }}>取消批量管理</Button> : <>
+          <Button variant="ghost" onClick={() => openSystem('all')}>全部知识页</Button>
+          {canEdit && <Button variant="secondary" onClick={() => nameSystem('new')}><Plus size={15} />新建体系</Button>}
+          {isAdmin && <Button variant="secondary" disabled={!systems?.length} onClick={() => setSystemBatch(true)}>批量管理</Button>}
+        </>}
       </div></div>
-      {systemError && <ErrorBox message={systemError} retry={refresh} />}
-      {systemLoading || loading ? <Loading /> : <div className="wiki-system-grid">
-        {[...(systems || []), { id: 'unassigned', title: '待归类' }].map(row => <button key={row.id} className="panel wiki-system-card" aria-label={`打开体系「${row.title}」`} onClick={() => openSystem(row.id)}>
-          <BookOpen size={22} /><span><strong>{row.title}</strong><small>{counts.get(row.id) || 0} 篇知识页</small></span><ArrowUpRight size={16} />
-        </button>)}
+      {isAdmin && systemBatch && <div className="wiki-selection-bar">
+        <label><input type="checkbox" checked={Boolean(systems?.length && selectedSystems.length === systems.length)}
+          disabled={!systems?.length} onChange={e => setChosenSystems(new Set(e.target.checked ? systems?.map(row => row.id) : []))} />全选体系</label>
+        <span className="muted small" role="status">已选 {selectedSystems.length} 个体系</span>
+        <Button variant="danger" disabled={!selectedSystems.length} onClick={() => setSystemDeleteSelection(selectedSystems)}>删除所选体系</Button>
+      </div>}
+      {(systemError || countsError) && <ErrorBox message={systemError || countsError} retry={refresh} />}
+      {systemLoading || countsLoading ? <Loading /> : <div className="wiki-system-grid">
+        {[...(systems || []), { id: 'unassigned', title: '待归类' }].map(row => {
+          const selecting = systemBatch && isAdmin;
+          const checked = chosenSystems.has(row.id);
+          return <button key={row.id} type="button" className="panel wiki-system-card"
+            role={selecting ? 'checkbox' : undefined} aria-checked={selecting ? checked : undefined}
+            aria-label={selecting ? `选择体系「${row.title}」` : `打开体系「${row.title}」`}
+            disabled={selecting && row.id === 'unassigned'} onClick={() => {
+              if (!selecting) { openSystem(row.id); return; }
+              setChosenSystems(previous => {
+                const updated = new Set(previous);
+                if (updated.has(row.id)) updated.delete(row.id); else updated.add(row.id);
+                return updated;
+              });
+            }}>
+            {selecting ? <span aria-hidden="true" className={`wiki-choice ${checked ? 'checked' : ''}`}>{checked && '✓'}</span> : <BookOpen size={22} />}
+            <span><strong>{row.title}</strong><small>{counts.get(row.id) || 0} 篇知识页</small></span>
+            {!selecting && <ArrowUpRight size={16} />}
+          </button>;
+        })}
       </div>}
     </section> : booksError ? <ErrorBox message={booksError} retry={refresh} /> : loadingBooks ? <BookDirectoryPlaceholder /> : directoryView ? (
       book ? <BookDirectory key={book.source_id} book={book} system={systemKey!} manage={canEdit ? () => setBookSource(book.source_id) : undefined} /> :
@@ -283,8 +349,19 @@ export default function Wiki({ id, sourceId, systemKey, bookKey, cardsView }: { 
           <button key={row.source_id} className="panel wiki-system-card" onClick={() => openBookView(row.source_id)}>
             <BookOpen size={22} /><span><strong>{row.title}</strong><small>{row.entries.filter(entry => entry.level === 1).length} 章</small></span><ArrowUpRight size={16} />
           </button>)}</section>
-    ) : loading && !pages ? <Loading /> : filtered?.length ? <div className="wiki-grid">{filtered.map(page => <button key={page.id} className="panel wiki-card" role={batch ? 'checkbox' : undefined} aria-checked={batch ? chosen.has(page.id) : undefined} aria-label={batch ? `选择「${page.title}」` : undefined}
-      disabled={batch && !isAdmin && page.status !== 'draft'} onClick={() => batch ? toggle(page) : navigate(book ? bookPageLink(book,page.id,systemKey!).slice(1) : '/wiki/' + page.id)}><div className="section-heading"><span className="wiki-kind">{batch ? <span aria-hidden="true" className={`wiki-choice ${chosen.has(page.id) ? 'checked' : ''}`}>{chosen.has(page.id) && '✓'}</span> : <BookOpen size={16} />}{KINDS[page.kind]}</span><Badge tone={page.status === 'published' ? 'mint' : 'orange'}>{page.status === 'published' ? '已发布' : '草稿'}</Badge></div><h2><MathText text={page.title} /></h2><p><MathText text={page.summary || '补充摘要，让主题更容易被找到。'} /></p><div className="wiki-tags">{page.tags.map(tag => <Badge key={tag} tone="gray">{tag}</Badge>)}</div><footer><span>{systemKey === 'all' ? systems?.find(row => row.id === page.system_id)?.title || '待归类' : page.category}</span><span>v{page._version} · {formatDate(page.updated_at)}<ArrowUpRight size={14} /></span></footer></button>)}</div> : <section className="panel"><Empty icon={<BookOpen size={28} />} title={scoped?.length ? '没有匹配的知识页' : '此目录还没有知识页'} text="围绕一个主题，将多份资料的证据串联起来。支持概念、方法实践和主题综述。" action={canEdit && <Button onClick={() => setNewOpen(true)}>整理第一篇知识页</Button>} /></section> : <section className="panel wiki-audit"><div className="section-heading"><h2>知识库质量检查</h2><small>{audit ? new Date(audit.checked_at).toLocaleString('zh-CN') : ''}</small></div><p className="muted">检查未整理资料、无来源页面、引用编号、孤立页面、同名页面、解析失败和未解决讨论。结果依据规则计算，需要你判断如何整理。</p>{auditError && <ErrorBox message={auditError} retry={refresh} />}{audit?.issues.map((issue, i) => <button className="wiki-issue" key={i} onClick={() => navigate(issue.path)}><span className={`wiki-issue-dot ${issue.severity}`} /><span><strong>{issue.title}</strong><small>{issue.detail}</small></span><ArrowUpRight size={16} /></button>)}{audit && !audit.issues.length && <Empty title="当前没有待处理提示" text="继续积累资料，并定期核对已发布知识页。" />}</section>}
+    ) : loading && !pages ? <Loading /> : filtered?.length ? <><div className="wiki-grid">{filtered.slice(0, cardLimit).map(page => <button key={page.id} className="panel wiki-card" role={batch ? 'checkbox' : undefined} aria-checked={batch ? chosen.has(page.id) : undefined} aria-label={batch ? `选择「${page.title}」` : undefined}
+      disabled={batch && !isAdmin && page.status !== 'draft'} onClick={() => batch ? toggle(page) : navigate(book ? bookPageLink(book,page.id,systemKey!).slice(1) : '/wiki/' + page.id)}><div className="section-heading"><span className="wiki-kind">{batch ? <span aria-hidden="true" className={`wiki-choice ${chosen.has(page.id) ? 'checked' : ''}`}>{chosen.has(page.id) && '✓'}</span> : <BookOpen size={16} />}{KINDS[page.kind]}</span><Badge tone={page.status === 'published' ? 'mint' : 'orange'}>{page.status === 'published' ? '已发布' : '草稿'}</Badge></div><h2><MathText text={page.title} /></h2><p><MathText text={page.summary || '补充摘要，让主题更容易被找到。'} /></p><div className="wiki-tags">{page.tags.map(tag => <Badge key={tag} tone="gray">{tag}</Badge>)}</div><footer><span>{systemKey === 'all' ? systems?.find(row => row.id === page.system_id)?.title || '待归类' : page.category}</span><span>v{page._version} · {formatDate(page.updated_at)}<ArrowUpRight size={14} /></span></footer></button>)}</div>{filtered.length > cardLimit && <div className="wiki-load-more">
+      <Button variant="secondary" onClick={() => setCardLimit(value => value + cardBatchSize)}>加载更多</Button>
+      <span className="muted small">已显示 {cardLimit} / {filtered.length} 篇</span>
+    </div>}</> : <section className="panel"><Empty icon={<BookOpen size={28} />} title={scoped?.length ? '没有匹配的知识页' : '此目录还没有知识页'} text="围绕一个主题，将多份资料的证据串联起来。支持概念、方法实践和主题综述。" action={canEdit && <Button onClick={() => setNewOpen(true)}>整理第一篇知识页</Button>} /></section> : <WikiQualityReview system={systemKey} systems={systems ?? []} />}
+    {!!systemDeleteSelection.length && isAdmin && <WikiSystemDelete systems={systemDeleteSelection} onClose={(deleted, attempted) => {
+      setSystemDeleteSelection([]);
+      if (!attempted) return;
+      setChosenSystems(previous => new Set([...previous].filter(id => !deleted.includes(id))));
+      if (systemKey && deleted.includes(systemKey)) openSystem('unassigned');
+      refresh();
+      if (deleted.length) notify(`已删除 ${deleted.length} 个体系。`);
+    }} />}
     {systemForm && <Modal title={systemForm === 'new' ? '新建体系' : '重命名体系'} onClose={() => { if (!systemBusy) setSystemForm(null); }}>
       <form onSubmit={saveSystem}><Field label="体系名称"><input autoFocus required maxLength={200} value={name} onChange={e => setName(e.target.value)} /></Field>
         {systemMessage && <ErrorBox message={systemMessage} />}
@@ -293,13 +370,13 @@ export default function Wiki({ id, sourceId, systemKey, bookKey, cardsView }: { 
     </Modal>}
     {snapshot.length > 0 && moving && <Modal title={`移动 ${snapshot.length} 篇知识页`} onClose={() => { if (!deleting) setSnapshot([]); }}>
       <Field label="目标体系"><select value={target} onChange={e => setTarget(e.target.value)}><option value="">请选择</option>
-        {[...(systems || []), { id: 'unassigned', title: '待归类' }].filter(row => row.id !== systemKey).map(row => <option value={row.id} key={row.id}>{row.title}</option>)}
+        {moveTargets.map(row => <option value={row.id} key={row.id}>{row.title}{row.alreadyThere ? '（已在此体系）' : ''}</option>)}
       </select></Field>
       <ul className="batch-delete-list">{snapshot.map(page => <li key={page.id}>{page.title}</li>)}</ul>
       {deleteError && <ErrorBox message={deleteError} />}
       <div className="form-footer"><Button variant="secondary" disabled={deleting} onClick={() => setSnapshot([])}>取消</Button>
         {deleteError && <Button variant="secondary" disabled={deleting} onClick={() => { setSnapshot([]); refresh(); }}>刷新并核对选择</Button>}
-        <Button disabled={!target} loading={deleting} onClick={moveSelected}>确认移动</Button></div>
+        <Button disabled={!canMove} loading={deleting} onClick={moveSelected}>确认移动</Button></div>
     </Modal>}
     {snapshot.length > 0 && !moving && <Modal title={`删除这 ${snapshot.length} 篇知识页？`} onClose={() => { if (!deleting) setSnapshot([]); }}>
       <p>将同时删除下列知识页的正文、历史版本、讨论与关联任务。此操作无法撤销。</p>

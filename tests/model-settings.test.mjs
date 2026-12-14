@@ -120,6 +120,11 @@ test('中转连接使用选定协议和流式传输，按来源保存凭据', as
     const relay = createServer(async (req, res) => {
       const parts = [];
       for await (const part of req) parts.push(part);
+      if (req.method === 'GET' && req.url === '/v1/models') {
+        assert.equal(req.headers['x-openai-actor-authorization'], 'synthetic-relay-actor');
+        res.end(JSON.stringify({data:[{id:'z-test'},{id:'a-test'},{id:'z-test'}]}));
+        return;
+      }
       const payload = JSON.parse(Buffer.concat(parts).toString());
       calls.push({ path: req.url, headers: req.headers, payload });
       if (!payload.stream || mode === 'json') {
@@ -152,6 +157,8 @@ test('中转连接使用选定协议和流式传输，按来源保存凭据', as
   assert.equal(saved.status, 200);
   assert.equal(saved.data.endpoint, baseUrl + '/responses');
   assert.equal(saved.data.actorHeaderConfigured, true);
+  const catalog = await request('/api/settings/models', {method:'POST'});
+  assert.deepEqual(catalog.data.models,['a-test','z-test']);
   await app.restart();
   for (const publicSettings of [saved.data, (await request('/api/settings')).data]) {
     assert.equal(publicSettings.protocol, 'responses');

@@ -2,7 +2,7 @@ import { lazy, Suspense, useState } from 'react';
 import { ArrowLeft, ArrowUpRight, ChevronRight, FileText, GitFork, Link2, Pause, Plus, RefreshCw, Save, Search, Sparkles, Trash2 } from 'lucide-react';
 import { navigate, post, remove, useData, formatDate } from '../api';
 import { Badge, Button, Confirm, Empty, ErrorBox, Field, IconButton, Loading, Modal, PageTitle, RichText, useApp } from '../ui';
-import type { Knowledge, WikiPage } from '../types';
+import type { Knowledge, WikiPageSummary } from '../types';
 import type { SourceRange } from './ProjectReader';
 
 type Counts = { total: number; indexed: number; skipped: number; unavailable?: number };
@@ -166,7 +166,7 @@ function LinkEditor({ endpoint, sid, file, close }: { endpoint: string; sid: str
   const [kind, setKind] = useState('wiki'), [target, setTarget] = useState(''), [relation, setRelation] = useState('实现');
   const [first, setFirst] = useState(file.first), [last, setLast] = useState(Math.min(file.last,file.first+119)), [note, setNote] = useState('');
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
-  const list = useData<(WikiPage | Knowledge)[]>(kind === 'wiki' ? '/api/wiki' : '/api/knowledge');
+  const list = useData<(WikiPageSummary | Knowledge)[]>(kind === 'wiki' ? '/api/wiki?view=summary' : '/api/knowledge');
   return <Modal title="关联代码与知识" subtitle={file.path} onClose={() => { if (!busy) close(); }}>
     <form onSubmit={async e => {
       e.preventDefault(); setBusy(true); setError('');

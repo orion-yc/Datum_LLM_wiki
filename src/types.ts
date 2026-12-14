@@ -4,6 +4,15 @@ export type Source = { id: string; title: string; filename: string; type: 'pdf' 
 export type Chunk = { id: string; source_id: string; page: number; heading: string; content: string; position: number; source_title?: string; active?: number; parse_job_id?: string };
 export type Note = { selection?: ReaderSelection | null; id: string; source_id: string; chunk_id: string | null; title: string; content: string; created_at: string };
 export type SourceDetail = Source & { chunks: Chunk[]; notes: Note[]; knowledge_links: { id: string; knowledge_id: string; selection: ReaderSelection }[] };
+export type SourceStatus = Pick<Source, 'id' | 'status' | 'progress' | 'error'> & {
+  parse_revision: number;
+  ai_parse?: Pick<PdfParseJob, 'id' | 'status' | 'completed_pages' | 'first_page' | 'last_page'>;
+};
+export type ReaderDetail = SourceDetail & {
+  parse_revision: number;
+  directory: Pick<Chunk, 'id' | 'page' | 'heading'>[];
+  window: { first: number; last: number };
+};
 export type Knowledge = { id: string; title: string; summary: string; tags: string[]; prerequisites: string[]; source_id: string | null; chunk_id: string | null; mastery: string; draft: boolean; due_at: string | null; created_at: string; updated_at: string };
 export type Skill = { id: string; title: string; description: string; criteria: string; knowledge_ids: string[]; status: string; evidence: string; created_at: string };
 export type Step = { id: string; title: string; done: boolean };
@@ -37,4 +46,16 @@ export type WikiSystem = { id: string; title: string };
 export type WikiLink = { system_id?: string | null; id: string; title: string; status: 'draft' | 'published' };
 export type WikiPage = { system_id?: string | null; id: string; title: string; kind: 'concept' | 'method' | 'overview'; category: string; summary: string; body: string; tags: string[]; status: 'draft' | 'published'; citations: WikiEvidence[]; related_ids: string[]; related?: WikiLink[]; backlinks?: WikiLink[]; _version: number; updated_at: string; generation_mode?: string; coverage?: { source_id: string; title: string; total_chunks: number; used_chunks: number }[] };
 export type WikiHistory = { id: string; version: number; author_name: string; created_at: string; snapshot: WikiPage };
-export type WikiAudit = { checked_at: string; pages: number; published: number; issues: { kind: string; severity: 'high' | 'medium' | 'info'; title: string; detail: string; path: string }[] };
+export type WikiPageSummary = Pick<WikiPage, 'id' | 'system_id' | 'title' | 'kind' | 'summary' | 'category' | 'tags' | 'status' | 'updated_at' | '_version'>;
+export type WikiAuditIssue = {
+  kind: string;
+  severity: 'high' | 'medium' | 'info';
+  title: string;
+  detail: string;
+  path: string;
+  system_id?: string | null;
+  global?: boolean;
+  context?: string;
+  related?: { id: string; title: string; context?: string }[];
+};
+export type WikiAudit = { checked_at: string; pages: number; published: number; issues: WikiAuditIssue[] };

@@ -56,10 +56,13 @@ export default function ModelConnection({ saved, refresh, isAdmin }: Props) {
     setBusy('save');
     setError('');
     try {
-      await put('/api/settings', {
+      const result = await put<Settings>('/api/settings', {
         baseUrl, protocol, stream: useStream, model, reasoningEffort: effort, pdfModel,
         apiKey: apiKey || undefined, clearKey, actorHeader: clearActor ? '' : actor || undefined
       });
+      setBaseUrl(result.baseUrl); setModel(result.model); setPdfModel(result.pdfModel);
+      setApiKey(''); setActor(''); setClearKey(false); setClearActor(false); setVisible(false);
+      setCatalog(null);
       notify('模型配置已保存。');
       refresh();
     } catch (e) { setError((e as Error).message); }

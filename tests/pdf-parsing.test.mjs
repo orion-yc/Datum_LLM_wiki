@@ -234,7 +234,7 @@ test('PDF v3 升级与中断恢复：迁移备份、原始片段不变、已完�
   const before = (await f.request(`/api/sources/${id}`)).data;
   await f.server.stop();
   const oldDb = new DatabaseSync(join(f.server.dataDir, 'knowledge.sqlite'));
-  oldDb.exec("DROP TABLE pdf_parse_pages; DROP TABLE pdf_parse_jobs; DROP INDEX chunks_active_source; ALTER TABLE sources DROP COLUMN parse_revision; ALTER TABLE chunks DROP COLUMN active; ALTER TABLE chunks DROP COLUMN parse_job_id; UPDATE config SET value='3' WHERE key='schema_version'"); oldDb.close();
+  oldDb.exec("DROP TRIGGER IF EXISTS search_chunk_insert; DROP TRIGGER IF EXISTS search_chunk_update; DROP TRIGGER IF EXISTS search_chunk_delete; DROP TRIGGER IF EXISTS search_wiki_insert; DROP TRIGGER IF EXISTS search_wiki_update; DROP TRIGGER IF EXISTS search_wiki_delete; DROP TABLE IF EXISTS search_text; DROP TABLE IF EXISTS search_documents; DROP TABLE IF EXISTS search_dirty; DROP TABLE pdf_parse_pages; DROP TABLE pdf_parse_jobs; DROP INDEX chunks_active_source; ALTER TABLE sources DROP COLUMN parse_revision; ALTER TABLE chunks DROP COLUMN active; ALTER TABLE chunks DROP COLUMN parse_job_id; UPDATE config SET value='3' WHERE key='schema_version'"); oldDb.close();
   await f.server.start();
   assert.deepEqual((await f.request(`/api/sources/${id}`)).data.chunks.map(c => c.id), before.chunks.map(c => c.id));
   f.mode('blocked'); await f.start(id, 1, 1); await f.waitJob(id, ['running']);

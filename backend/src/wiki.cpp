@@ -1,5 +1,8 @@
 #include "study_evidence.hpp"
 #include <algorithm>
+#include <memory>
+#include <optional>
+#include <vector>
 
 // Called inside the transaction that creates or classifies a page.
 static QString sourceSystem(Database &db, const QString &sourceId) {
@@ -250,14 +253,156 @@ static void publishReady(Database &db, const Obj &row) {
           409, "请先处理知识页中未解决的讨论。");
 }
 
+static void saveWikiState(Database &db, const QString &id, const QString &status, const Obj &user) {
+  db.update("wiki_pages", id, {{"status", status}, {"updated_at", now()}});
+  db.bump("wiki_pages", id);
+  snapshot(db, id, user);
+}
+
+static void batchPublish(Context &c) {
+  c.needEditor();
+  const auto ids = c.body["ids"].toArray();
+  const auto versions = c.body["versions"].toObject();
+  require(!ids.isEmpty(), 400, "请选择要发布的知识页。");
+  require(versions.size() == ids.size(), 400, "请提供每篇知识页的当前版本。");
+  require(!c.body.contains("preview") || c.body["preview"].isBool(), 400, "预检选项必须为布尔值。");
+  const bool preview = c.body["preview"].toBool();
+  QSet<QString> selected;
+  for (const auto &value : ids) {
+    const auto id = value.toString();
+    require(!id.isEmpty() && !selected.contains(id), 400, "知识页 ID 为空或重复。");
+    require(versions.value(id).toInt(-1) > 0, 400, "请提供有效的知识页版本。");
+    selected.insert(id);
+  }
+
+  auto &db = c.db;
+  std::optional<Tx> tx;
+  if (!preview) tx.emplace(db);
+  Arr ready, blocked;
+  for (const auto &value : ids) {
+    const auto id = value.toString();
+    auto row = db.decorate("wiki_pages", db.one("SELECT * FROM wiki_pages WHERE id=?", {id}));
+    QString reason;
+    if (row.isEmpty()) {
+      reason = "知识页不存在或已被删除。";
+    } else if (str(row, "status") != "draft") {
+      reason = "知识页已发布。";
+    } else if (row["_version"].toInt() != versions.value(id).toInt()) {
+      reason = "知识页已更新，请刷新后重新核对。";
+    } else {
+      row["citations"] = evidence(db, id);
+      try {
+        publishReady(db, row);
+      } catch (const Error &error) {
+        if (error.status != 400 && error.status != 409) throw;
+        reason = QString::fromUtf8(error.what());
+      }
+    }
+    if (reason.isEmpty()) {
+      if (!preview) saveWikiState(db, id, "published", c.user);
+      ready.append(id);
+    } else {
+      blocked.append(Obj{{"id", id}, {"title", row["title"].toString("已删除的知识页")}, {"reason", reason}});
+    }
+  }
+  if (!preview) {
+    if (!ready.isEmpty())
+      db.activity(c.user, "wiki", QString("批量发布了 %1 篇知识页").arg(ready.size()));
+    tx->commit();
+  }
+  c.json(Obj{{preview ? "ready" : "published", ready}, {"blocked", blocked}});
+}
+
+static QString wikiSearchContent(const Obj &row) {
+  return str(row, "summary") + " " + str(row, "body") + " " + pack(row["tags"]);
+}
+
+// Source writes mark changed IDs in the same transaction as the authoritative rows.
+// Rebuild those entries using the same words and Chinese bigrams as rankChunks.
+static void refreshSearchIndex(Database &db) {
+  for (;;) {
+    auto changes = db.all("SELECT kind,target_id FROM search_dirty ORDER BY kind,target_id LIMIT 256");
+    if (changes.isEmpty()) return;
+    for (auto value : changes) {
+      const auto change = value.toObject();
+      const auto kind = str(change, "kind"), id = str(change, "target_id");
+      const bool wiki = kind == "wiki";
+      const auto row = db.one(wiki ? "SELECT title heading,summary,body,tags FROM wiki_pages WHERE id=?"
+                                  : "SELECT heading,content FROM chunks WHERE id=? AND active=1", {id});
+      if (!row.isEmpty())
+        db.exec("INSERT OR IGNORE INTO search_documents(kind,target_id) VALUES(?,?)", {kind, id});
+      const auto key = db.one("SELECT id FROM search_documents WHERE kind=? AND target_id=?", {kind, id});
+      if (!key.isEmpty()) {
+        const auto rowId = key["id"].toVariant();
+        db.exec("DELETE FROM search_text WHERE rowid=?", {rowId});
+        if (row.isEmpty()) {
+          db.exec("DELETE FROM search_documents WHERE id=?", {rowId});
+        } else {
+          db.exec("INSERT INTO search_text(rowid,heading,content) VALUES(?,?,?)",
+                  {rowId, tokens(str(row, "heading")).join(' '),
+                   tokens(wiki ? wikiSearchContent(row) : str(row, "content")).join(' ')});
+        }
+      }
+      db.exec("DELETE FROM search_dirty WHERE kind=? AND target_id=?", {kind,id});
+    }
+  }
+}
+void initializeSearch(Database &db) {
+  if (db.one("SELECT name FROM pragma_module_list WHERE name='fts5'").isEmpty()) return;
+  if (!db.one("SELECT name FROM sqlite_master WHERE name='search_text'").isEmpty()) return;
+  db.exec("CREATE VIRTUAL TABLE search_text USING fts5(heading,content,tokenize='unicode61 tokenchars ''_''')");
+  db.exec("CREATE TABLE search_documents(id INTEGER PRIMARY KEY,kind TEXT NOT NULL,target_id TEXT NOT NULL,UNIQUE(kind,target_id))");
+  db.exec("CREATE TABLE search_dirty(kind TEXT NOT NULL,target_id TEXT NOT NULL,PRIMARY KEY(kind,target_id)) WITHOUT ROWID");
+  for (const auto &table : {QString("chunks"), QString("wiki_pages")}) {
+    const bool wiki = table == "wiki_pages";
+    const QString kind = wiki ? "wiki" : "chunk";
+    const QString fields = wiki ? "title,summary,body,tags" : "heading,content,active";
+    db.exec("CREATE TRIGGER search_" + kind + "_insert AFTER INSERT ON " + table +
+            " BEGIN INSERT OR IGNORE INTO search_dirty VALUES('" + kind + "',new.id); END");
+    db.exec("CREATE TRIGGER search_" + kind + "_update AFTER UPDATE OF " + fields + " ON " + table +
+            " BEGIN INSERT OR IGNORE INTO search_dirty VALUES('" + kind + "',new.id); END");
+    db.exec("CREATE TRIGGER search_" + kind + "_delete AFTER DELETE ON " + table +
+            " BEGIN INSERT OR IGNORE INTO search_dirty VALUES('" + kind + "',old.id); END");
+    db.exec("INSERT INTO search_dirty SELECT '" + kind + "',id FROM " + table + (wiki ? "" : " WHERE active=1"));
+  }
+  refreshSearchIndex(db);
+}
+
+static const QString searchJoin = " JOIN search_documents d ON d.target_id=%1.id AND d.kind=? "
+                                  "JOIN search_text ON search_text.rowid=d.id";
+static QString searchMatch(const QString &question) {
+  auto terms = tokens(question);
+  terms.removeDuplicates();
+  if (terms.size() > 256) terms = terms.mid(0,256);
+  for (auto &term : terms) term = '"' + term + '"';
+  return terms.join(" OR ");
+}
+static bool useSearchIndex(Database &db) {
+  if (db.one("SELECT name FROM sqlite_master WHERE name='search_text'").isEmpty()) return false;
+  if (!db.one("SELECT 1 FROM search_dirty LIMIT 1").isEmpty()) {
+    Tx tx(db);
+    refreshSearchIndex(db);
+    tx.commit();
+  }
+  return true;
+}
+
 Arr wikiSearch(Database &db, const QString &query, int limit, bool publishedOnly) {
+  const auto match = searchMatch(query);
+  if (match.isEmpty()) return {};
+  const bool indexed = useSearchIndex(db);
+  const QString publishedFilter = publishedOnly ? " AND p.status='published'" : "";
+  const auto candidates = indexed
+      ? db.all("SELECT p.* FROM wiki_pages p" + searchJoin.arg("p") +
+               " WHERE search_text MATCH ?" + publishedFilter +
+               " ORDER BY bm25(search_text,3.0,1.0),p.updated_at DESC,p.id LIMIT ?",
+               {"wiki",match,qMax(240,limit*3)})
+      : db.all("SELECT p.* FROM wiki_pages p WHERE 1=1" + publishedFilter + " ORDER BY p.updated_at DESC,p.id");
   Arr documents;
-  for (auto v : db.all("SELECT * FROM wiki_pages" +
-                       (publishedOnly ? QString(" WHERE status='published'") : QString()) +
-                       " ORDER BY updated_at DESC,id")) {
-    auto row = db.decorate("wiki_pages", v.toObject());
+  for (auto v : candidates) {
+    auto row = v.toObject();
     row["heading"] = str(row, "title");
-    row["content"] = str(row, "summary") + " " + str(row, "body") + " " + pack(row["tags"]);
+    row["content"] = wikiSearchContent(row);
     documents.append(row);
   }
   auto ranked = rankChunks(query, documents, limit);
@@ -266,17 +411,25 @@ Arr wikiSearch(Database &db, const QString &query, int limit, bool publishedOnly
     auto row = v.toObject();
     row.remove("heading");
     row.remove("content");
-    result.append(row);
+    result.append(db.decorate("wiki_pages", row));
   }
   return result;
 }
 
 Arr retrieveEvidence(Database &db, const QString &query, const QString &source, int limit) {
-  auto corpus = db.all("SELECT c.*,s.title source_title,s.type source_type FROM chunks c JOIN "
-                       "sources s ON s.id=c.source_id WHERE s.status='ready' AND c.active=1" +
-                           (source.isEmpty() ? QString() : " AND c.source_id=?") +
-                           " ORDER BY c.source_id,c.position",
-                       source.isEmpty() ? QVariantList{} : QVariantList{source});
+  const auto match = searchMatch(query);
+  if (match.isEmpty()) return {};
+  const bool indexed = useSearchIndex(db);
+  const QString selection = "SELECT c.*,s.title source_title,s.type source_type FROM chunks c "
+                            "JOIN sources s ON s.id=c.source_id";
+  const QString scope = " WHERE s.status='ready' AND c.active=1" +
+                        (source.isEmpty() ? QString() : " AND c.source_id=?");
+  const QVariantList sourceArgs = source.isEmpty() ? QVariantList{} : QVariantList{source};
+  const auto corpus = indexed
+      ? db.all(selection + searchJoin.arg("c") + scope + " AND search_text MATCH ? "
+               "ORDER BY bm25(search_text,3.0,1.0),c.source_id,c.position LIMIT 240",
+               QVariantList{"chunk"} + sourceArgs + QVariantList{match})
+      : db.all(selection + scope + " ORDER BY c.source_id,c.position", sourceArgs);
   QMap<QString, Obj> byId;
   for (auto v : corpus)
     byId[str(v.toObject(), "id")] = v.toObject();
@@ -291,8 +444,11 @@ Arr retrieveEvidence(Database &db, const QString &query, const QString &source, 
     ++rank;
     for (auto e : evidence(db, str(page, "id"))) {
       auto chunkId = str(e.toObject(), "chunk_id");
-      if (!byId.contains(chunkId))
-        continue;
+      if (!byId.contains(chunkId)) {
+        const auto cited = db.one(selection + scope + " AND c.id=?", sourceArgs + QVariantList{chunkId});
+        if (cited.isEmpty()) continue;
+        byId[chunkId] = cited;
+      }
       scores[chunkId] += 0.8 / (60 + rank);
       guides[chunkId].append(
           Obj{{"id", page["id"]}, {"title", page["title"]}, {"version", page["_version"]}});
@@ -470,78 +626,169 @@ static Obj draft(Context &c) {
   return row;
 }
 
-static QString normalizedTitle(QString s) {
-  return s.normalized(QString::NormalizationForm_KC).toLower().remove(QRegularExpression("\\s+"));
+static QString normalizedTitle(QString title) {
+  static const QRegularExpression whitespace("\\s+", QRegularExpression::UseUnicodePropertiesOption);
+  return title.normalized(QString::NormalizationForm_KC).toCaseFolded().remove(whitespace);
 }
+
+struct AuditBookLocation {
+  QString sourceId;
+  QStringList ancestorIds;
+  QString context;
+};
+
+static Arr bookEntries(const Obj &plan);
+
+static QHash<QString, QList<AuditBookLocation>>
+auditBookLocations(Database &db, const QHash<QString, QString> &pageSystems) {
+  QHash<QString, QList<AuditBookLocation>> locations;
+  const auto books = db.all("SELECT p.source_id,p.system_id,p.outline,s.title "
+                            "FROM wiki_book_plans p JOIN sources s ON s.id=p.source_id "
+                            "ORDER BY s.title,s.id");
+  for (const auto &value : books) {
+    const auto book = value.toObject();
+    const auto system = str(book, "system_id");
+    const auto source = str(book, "source_id");
+    QList<Obj> ancestors;
+    for (const auto &item : bookEntries(book)) {
+      const auto entry = item.toObject();
+      const int level = entry["level"].toInt();
+      while (!ancestors.isEmpty() && ancestors.last()["level"].toInt() >= level)
+        ancestors.removeLast();
+      const auto id = str(entry, "wiki_id");
+      if (pageSystems.contains(id) && pageSystems.value(id) == system) {
+        QStringList ancestorIds, titles{str(book, "title")};
+        for (const auto &ancestor : ancestors) {
+          ancestorIds.append(str(ancestor, "id"));
+          titles.append(str(ancestor, "title"));
+        }
+        locations[id].append({source, ancestorIds, titles.join(" › ")});
+      }
+      ancestors.append(entry);
+    }
+  }
+  return locations;
+}
+
 static Obj audit(Database &db) {
-  Arr issues;
-  auto pages = db.list("wiki_pages");
-  QMap<QString, QString> titles;
-  auto issue = [&](const QString &kind, const QString &severity, const QString &title,
-                   const QString &detail, const QString &path) {
-    issues.append(Obj{{"kind", kind},
-                      {"severity", severity},
-                      {"title", title},
-                      {"detail", detail},
-                      {"path", path}});
+  Arr high, medium, info;
+  const auto pages = db.all(
+      "SELECT p.id,p.title,p.kind,p.status,p.body,p.system_id,"
+      "(SELECT count(*) FROM wiki_evidence e JOIN chunks c ON c.id=e.chunk_id "
+      " JOIN sources s ON s.id=c.source_id WHERE e.page_id=p.id) evidence_count,"
+      "EXISTS(SELECT 1 FROM wiki_links l WHERE l.target_id=p.id) has_backlinks "
+      "FROM wiki_pages p ORDER BY p.created_at DESC,p.id");
+  QHash<QString, QString> pageSystems;
+  QHash<QString, QMap<QString, QList<Obj>>> titles;
+  for (const auto &value : pages) {
+    const auto page = value.toObject();
+    const auto system = str(page, "system_id");
+    pageSystems.insert(str(page, "id"), system);
+    titles[system][normalizedTitle(str(page, "title"))].append(page);
+  }
+  const auto locations = auditBookLocations(db, pageSystems);
+  auto issue = [&](const QString &kind, const QString &severity, const Obj &row,
+                   const QString &detail, const QString &path, bool global = false) {
+    Obj result{{"kind", kind}, {"severity", severity}, {"title", row["title"]},
+               {"detail", detail}, {"path", path}, {"system_id", row["system_id"]}};
+    if (global) result["global"] = true;
+    return result;
   };
   int published = 0;
-  for (auto v : pages) {
-    auto row = v.toObject();
-    auto id = str(row, "id"), path = "/wiki/" + id;
-    auto cites = evidence(db, id);
-    if (str(row, "status") == "draft")
-      issue("draft", "info", str(row, "title"), "草稿待整理与核对，尚未用于辅助问答检索。", path);
+  for (const auto &value : pages) {
+    const auto page = value.toObject();
+    const auto id = str(page, "id"), path = "/wiki/" + id;
+    const auto evidenceCount = page["evidence_count"].toInt();
+    const auto body = str(page, "body");
+    if (str(page, "status") == "draft")
+      info.append(issue("draft", "info", page, "草稿待整理与核对，尚未用于辅助问答检索。", path));
     else
       ++published;
-    if (cites.isEmpty())
-      issue("missing-evidence", "high", str(row, "title"), "尚未关联原文证据。", path);
-    if (!str(row, "body").isEmpty() && !validMarkers(str(row, "body"), int(cites.size())))
-      issue("citation-markers", "high", str(row, "title"),
-            "正文没有引用编号，或引用编号超出了证据范围。", path);
-    if (str(row, "body").isEmpty())
-      issue("empty-page", "high", str(row, "title"), "知识页正文尚未填写。", path);
-    if (str(row, "kind") != "overview" &&
-        db.one("SELECT page_id FROM wiki_links WHERE target_id=? LIMIT 1", {id}).isEmpty())
-      issue("orphan", "info", str(row, "title"), "没有其他知识页链接到此页，可从相关主题补充关联。",
-            path);
-    auto title = normalizedTitle(str(row, "title"));
-    if (titles.contains(title))
-      issue("duplicate-title", "medium", str(row, "title"),
-            "存在同名知识页，请核对范围后决定合并或区分标题。", path);
-    titles[title] = id;
+    if (evidenceCount == 0)
+      high.append(issue("missing-evidence", "high", page, "尚未关联原文证据。", path));
+    if (!body.isEmpty() && !validMarkers(body, evidenceCount))
+      high.append(issue("citation-markers", "high", page, "正文没有引用编号，或引用编号超出了证据范围。", path));
+    if (body.isEmpty())
+      high.append(issue("empty-page", "high", page, "知识页正文尚未填写。", path));
+    if (str(page, "kind") != "overview" && !page["has_backlinks"].toInt())
+      info.append(issue("orphan", "info", page, "没有其他知识页链接到此页，可从相关主题补充关联。", path));
+
+    const auto &ownLocations = locations.value(id);
+    const auto &sameTitles = titles.value(str(page, "system_id")).value(normalizedTitle(str(page, "title")));
+    Arr candidates;
+    QString context;
+    for (const auto &other : sameTitles) {
+      const auto otherId = str(other, "id");
+      if (otherId == id) continue;
+      const auto &otherLocations = locations.value(otherId);
+      auto candidate = Obj{{"id", otherId}, {"title", other["title"]}};
+      if (ownLocations.isEmpty() || otherLocations.isEmpty()) {
+        if (context.isEmpty() && !ownLocations.isEmpty()) context = ownLocations.first().context;
+        if (!otherLocations.isEmpty()) candidate["context"] = otherLocations.first().context;
+      } else {
+        // A directory distinguishes repeated headings by their parent entries, not parent titles.
+        bool sharedBranch = false;
+        for (const auto &own : ownLocations) {
+          const auto match = std::find_if(otherLocations.begin(), otherLocations.end(), [&](const auto &location) {
+            return location.sourceId == own.sourceId && location.ancestorIds == own.ancestorIds;
+          });
+          if (match == otherLocations.end()) continue;
+          if (context.isEmpty()) context = own.context;
+          candidate["context"] = match->context;
+          sharedBranch = true;
+          break;
+        }
+        if (!sharedBranch) continue;
+      }
+      candidates.append(candidate);
+      if (candidates.size() == 12) break;
+    }
+    if (!candidates.isEmpty()) {
+      auto duplicate = issue("duplicate-title", "medium", page,
+                             "存在同名知识页，请核对范围后决定合并或区分标题。", path);
+      duplicate["related"] = candidates;
+      if (!context.isEmpty()) duplicate["context"] = context;
+      medium.append(duplicate);
+    }
   }
-  for (auto v : db.all("SELECT s.id,s.title FROM sources s WHERE s.status='ready' AND NOT EXISTS "
-                       "(SELECT 1 FROM wiki_evidence e JOIN chunks c ON c.id=e.chunk_id WHERE "
-                       "c.source_id=s.id)")) {
-    auto row = v.toObject();
-    issue("unorganized-source", "medium", str(row, "title"),
-          "原文已解析，还没有被任何 Wiki 知识页整理。", "/wiki?source=" + str(row, "id"));
+  const auto sources = db.all(
+      "SELECT s.id,s.title,s.status,CASE WHEN p.source_id IS NULL THEN b.system_id ELSE p.system_id END system_id,"
+      "EXISTS(SELECT 1 FROM chunks c JOIN wiki_evidence e ON e.chunk_id=c.id WHERE c.source_id=s.id) organized,"
+      "(s.content_hash<>'' AND EXISTS(SELECT 1 FROM sources other "
+      " WHERE other.content_hash=s.content_hash AND other.id<>s.id)) duplicate "
+      "FROM sources s LEFT JOIN wiki_system_sources b ON b.source_id=s.id "
+      "LEFT JOIN wiki_book_plans p ON p.source_id=s.id ORDER BY s.created_at DESC,s.id");
+  for (const auto &value : sources) {
+    const auto source = value.toObject();
+    const auto id = str(source, "id");
+    const auto path = "/library/" + id;
+    const bool global = source["system_id"].isNull();
+    if (str(source, "status") == "ready" && !source["organized"].toInt())
+      medium.append(issue("unorganized-source", "medium", source,
+                          "原文已解析，还没有被任何 Wiki 知识页整理。", "/wiki?source=" + id, global));
+    if (str(source, "status") == "failed")
+      high.append(issue("failed-source", "high", source, "资料解析失败，请打开资料查看原因并重试。", path, global));
+    if (source["duplicate"].toInt())
+      medium.append(issue("duplicate-source", "medium", source,
+                          "历史资料中存在内容完全相同的文件，请核对后整理。", path, global));
   }
-  for (auto v : db.all("SELECT id,title FROM sources WHERE status='failed'")) {
-    auto row = v.toObject();
-    issue("failed-source", "high", str(row, "title"), "资料解析失败，请打开资料查看原因并重试。",
-          "/library/" + str(row, "id"));
+  for (const auto &value : db.all("SELECT p.id,p.title,p.system_id FROM wiki_links l "
+                                 "JOIN wiki_pages p ON p.id=l.page_id "
+                                 "LEFT JOIN wiki_pages target ON target.id=l.target_id WHERE target.id IS NULL")) {
+    const auto page = value.toObject();
+    high.append(issue("broken-link", "high", page, "知识页关联不存在，请重新保存关联关系。",
+                      "/wiki/" + str(page, "id")));
   }
-  for (auto v : db.all("SELECT s.id,s.title FROM sources s WHERE content_hash<>'' AND EXISTS "
-                       "(SELECT 1 FROM sources other WHERE other.content_hash=s.content_hash AND "
-                       "other.id<>s.id)")) {
-    auto row = v.toObject();
-    issue("duplicate-source", "medium", str(row, "title"),
-          "历史资料中存在内容完全相同的文件，请核对后整理。", "/library/" + str(row, "id"));
+  for (const auto &value : db.all("SELECT p.id,p.title,p.system_id,count(c.id) n FROM wiki_pages p JOIN comments c ON "
+                                 "c.kind='wiki' AND c.target_id=p.id WHERE c.resolved=0 GROUP BY p.id")) {
+    const auto page = value.toObject();
+    medium.append(issue("unresolved-discussion", "medium", page,
+                        QString("还有 %1 条未解决讨论。").arg(page["n"].toInt()), "/wiki/" + str(page, "id")));
   }
-  for (auto v : db.all("SELECT l.page_id id FROM wiki_links l LEFT JOIN wiki_pages p ON "
-                       "p.id=l.target_id WHERE p.id IS NULL"))
-    issue("broken-link", "high", "关联页缺失", "知识页关联不存在，请重新保存关联关系。",
-          "/wiki/" + str(v.toObject(), "id"));
-  for (auto v : db.all("SELECT p.id,p.title,count(c.id) n FROM wiki_pages p JOIN comments c ON "
-                       "c.kind='wiki' AND c.target_id=p.id WHERE c.resolved=0 GROUP BY p.id")) {
-    auto row = v.toObject();
-    issue("unresolved-discussion", "medium", str(row, "title"),
-          QString("还有 %1 条未解决讨论。").arg(row["n"].toInt()), "/wiki/" + str(row, "id"));
-  }
+  for (const auto &value : medium) high.append(value);
+  for (const auto &value : info) high.append(value);
   return {
-      {"checked_at", now()}, {"pages", pages.size()}, {"published", published}, {"issues", issues}};
+      {"checked_at", now()}, {"pages", pages.size()}, {"published", published}, {"issues", high}};
 }
 
 struct StudyPart {
@@ -653,8 +900,11 @@ static void wholeStudy(Context &c, const QString &sourceId) {
   existing = savedStudySystem(current);
   require(existing.isUndefined() || chosen.isUndefined() || chosen == existing, 409, "导读体系已变化，请刷新。");
   if (!existing.isUndefined()) row["system_id"] = existing;
-  else if (!chosen.isUndefined()) row["system_id"] = chosen;
-  else row["system_id"] = sourceSystem(db, sourceId);
+  else if (!chosen.isUndefined()) {
+    require(chosen.isNull() || !db.one("SELECT id FROM wiki_systems WHERE id=?", {chosen.toString()}).isEmpty(),
+            409, "所选体系已删除，请重新选择体系。");
+    row["system_id"] = chosen;
+  } else row["system_id"] = sourceSystem(db, sourceId);
   db.insert("wiki_pages", row);
   saveEdges(db, requested, Obj{{"citations",cites},{"related_ids",related}});
   snapshot(db, requested, c.user);
@@ -663,6 +913,50 @@ static void wholeStudy(Context &c, const QString &sourceId) {
 }
 
 #include "book_study.hpp"
+
+static Obj systemDeleteImpact(Database &db, const QString &id) {
+  db.must("wiki_systems", id);
+  return db.one(
+      "SELECT (SELECT count(*) FROM wiki_pages WHERE system_id=?) pages,"
+      "(SELECT count(*) FROM wiki_book_plans WHERE system_id=?) books,"
+      "(SELECT count(*) FROM wiki_book_plans p JOIN wiki_book_jobs j ON j.source_id=p.source_id "
+      "WHERE p.system_id=? AND j.status IN ('queued','running')) active_books",
+      {id, id, id});
+}
+
+static void deleteWikiSystem(Context &c, const QString &id) {
+  c.needAdmin();
+  auto &db = c.db;
+  require(c.body["pages"].toInt(-1) >= 0 && c.body["books"].toInt(-1) >= 0, 400,
+          "请先查看删除体系的影响范围。");
+  Tx tx(db);
+  const auto impact = systemDeleteImpact(db, id);
+  require(c.body["pages"] == impact["pages"] && c.body["books"] == impact["books"], 409,
+          "体系内容已变化，请重新核对影响范围。");
+  require(impact["active_books"].toInt() == 0, 409, "本体系有书籍正在整理，请等待完成或暂停任务。");
+
+  std::vector<std::unique_ptr<QLockFile>> locks;
+  for (const auto &value : db.all("SELECT source_id FROM wiki_book_plans WHERE system_id=?", {id})) {
+    auto lock = std::make_unique<QLockFile>(bookPlanLockPath(str(value.toObject(), "source_id")));
+    lock->setStaleLockTime(0);
+    require(lock->tryLock(0), 409, "本体系有书籍目录正在处理，请稍后重试。");
+    locks.push_back(std::move(lock));
+  }
+  const auto title = str(db.must("wiki_systems", id), "title");
+  for (const auto &value : db.all("SELECT id FROM wiki_pages WHERE system_id=?", {id})) {
+    const auto pageId = str(value.toObject(), "id");
+    db.update("wiki_pages", pageId, {{"system_id", Val::Null}, {"updated_at", now()}});
+    db.bump("wiki_pages", pageId);
+    snapshot(db, pageId, c.user);
+  }
+  // Keep the outline and its version intact so paused jobs can resume.
+  db.exec("UPDATE wiki_book_plans SET system_id=NULL WHERE system_id=?", {id});
+  db.exec("DELETE FROM wiki_system_sources WHERE system_id=?", {id});
+  db.exec("DELETE FROM wiki_systems WHERE id=?", {id});
+  db.activity(c.user, "wiki", "删除了知识体系《" + title + "》");
+  tx.commit();
+  c.json(Obj{{"pages", impact["pages"]}, {"books", impact["books"]}});
+}
 
 bool wikiRoutes(Context &c) {
   auto &db = c.db;
@@ -681,6 +975,19 @@ bool wikiRoutes(Context &c) {
   if (id == "systems") {
     if (p.size() == 3 && c.method("GET")) {
       c.json(db.all("SELECT id,title FROM wiki_systems ORDER BY title,id"));
+      return true;
+    }
+    if (p.size() == 4 && p[3] == "counts" && c.method("GET")) {
+      c.json(db.all("SELECT coalesce(system_id,'unassigned') id,count(*) pages FROM wiki_pages GROUP BY system_id"));
+      return true;
+    }
+    if (p.size() == 5 && p[4] == "delete-impact" && c.method("GET")) {
+      c.needAdmin();
+      c.json(systemDeleteImpact(db, p[3]));
+      return true;
+    }
+    if (p.size() == 4 && c.method("DELETE")) {
+      deleteWikiSystem(c, p[3]);
       return true;
     }
     const bool creating = p.size() == 3 && c.method("POST");
@@ -719,9 +1026,28 @@ bool wikiRoutes(Context &c) {
     c.json(draft(c));
     return true;
   }
+  if (p.size() == 3 && id == "batch-publish" && c.method("POST")) {
+    batchPublish(c);
+    return true;
+  }
   if (p.size() == 2 && c.method("GET")) {
     auto q = qs(c.req.get_param_value("q")).trimmed().left(200);
-    c.json(q.isEmpty() ? db.list("wiki_pages") : wikiSearch(db, q, 100));
+    if (q.isEmpty() && c.req.get_param_value("view") == "summary") {
+      const auto system = qs(c.req.get_param_value("system"));
+      QString sql = "SELECT p.id,p.system_id,p.title,p.kind,p.category,p.summary,p.tags,p.status,p.updated_at,"
+                    "coalesce(v.version,1) _version FROM wiki_pages p "
+                    "LEFT JOIN resource_versions v ON v.kind='wiki_pages' AND v.target_id=p.id";
+      QVariantList args;
+      if (system == "unassigned") {
+        sql += " WHERE p.system_id IS NULL";
+      } else if (!system.isEmpty() && system != "all") {
+        sql += " WHERE p.system_id=?";
+        args << system;
+      }
+      c.json(db.all(sql + " ORDER BY p.created_at DESC,p.id", args));
+    } else {
+      c.json(q.isEmpty() ? db.list("wiki_pages") : wikiSearch(db, q, 100));
+    }
     return true;
   }
   if ((p.size() == 2 && c.method("POST")) || (p.size() == 3 && c.method("PUT"))) {
@@ -811,7 +1137,10 @@ bool wikiRoutes(Context &c) {
     require(!h.isEmpty(), 404, "历史版本不存在。");
     auto old = h["snapshot"].toObject();
     auto row = pageBody(old);
-    if (old.contains("system_id")) row["system_id"] = systemChoice(db, old);
+    const auto oldSystem = old.value("system_id");
+    if (oldSystem.isNull() ||
+        (oldSystem.isString() && !db.one("SELECT id FROM wiki_systems WHERE id=?", {oldSystem.toString()}).isEmpty()))
+      row["system_id"] = oldSystem;
     row["status"] = "draft";
     row["updated_at"] = now();
     db.update("wiki_pages", id, row);
@@ -835,9 +1164,7 @@ bool wikiRoutes(Context &c) {
       publishReady(db, row);
     else
       c.needAdmin();
-    db.update("wiki_pages", id, {{"status", state}, {"updated_at", now()}});
-    db.bump("wiki_pages", id);
-    snapshot(db, id, c.user);
+    saveWikiState(db, id, state, c.user);
     db.activity(c.user, "wiki",
                 (state == "published" ? "发布了知识页《" : "重新整理知识页《") + str(row, "title") +
                     "》");

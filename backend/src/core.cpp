@@ -374,6 +374,7 @@ CREATE TABLE IF NOT EXISTS comparison_history(id TEXT PRIMARY KEY,comparison_id 
   initializeWiki(*this);
   initializePdf(*this);
   initializeProjects(*this);
+  initializeSearch(*this);
   config("schema_version", "10");
   if (config("team_name").isEmpty())
     config("team_name", "我的学习空间");
@@ -455,9 +456,9 @@ QStringList tokens(const QString &input) {
                                "如何", "为什么", "请", "解释", "一下", "这个", "the",
                                "is",   "of",     "to", "and",  "how",  "what"};
   QStringList result;
-  auto matches = QRegularExpression("[a-z0-9_]{2,}|[\\p{Han}]+",
-                                    QRegularExpression::UseUnicodePropertiesOption)
-                     .globalMatch(input.toLower());
+  static const QRegularExpression pattern("[a-z0-9_]{2,}|[\\p{Han}]+",
+                                          QRegularExpression::UseUnicodePropertiesOption);
+  auto matches = pattern.globalMatch(input.toLower());
   while (matches.hasNext()) {
     auto word = matches.next().captured();
     if (stop.contains(word))
@@ -557,8 +558,9 @@ Arr rankChunks(const QString &question, const Arr &chunks, int limit) {
   return out;
 }
 static QString modelApiRoot(QString url) {
-  for (const QString suffix : {QStringLiteral("/responses"), QStringLiteral("/chat/completions")}) {
-    if (url.endsWith(suffix)) {
+  const auto path = QUrl(url).path();
+  for (const QString &suffix : {QStringLiteral("/responses"), QStringLiteral("/chat/completions")}) {
+    if (path.endsWith(suffix) && url.endsWith(suffix)) {
       url.chop(suffix.size());
       break;
     }
@@ -576,7 +578,7 @@ static Obj connectionSettings(Database &db) {
   }
   const auto base = str(config,"model_base_url"), model = str(config,"model_name");
   const auto protocol = config["model_protocol"].toString("auto");
-  const bool responses = protocol == "responses" || (protocol == "auto" && base.endsWith("/responses"));
+  const bool responses = protocol == "responses" || (protocol == "auto" && QUrl(base).path().endsWith("/responses"));
   const auto key = str(config,"model_api_key"), actor = str(config,"model_actor_header");
   const auto effort = str(config,"model_reasoning_effort");
   return {{"baseUrl",base},{"model",model},{"protocol",protocol},{"stream",str(config,"model_stream")=="1"},
@@ -787,6 +789,10 @@ QString complete(Database &db, const Arr &messages, bool test, const CompletionO
     timer.setSingleShot(true);
     QObject::connect(&timer, &QTimer::timeout, reply, &QNetworkReply::abort);
     QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+    QTimer overall;
+    overall.setSingleShot(true);
+    QObject::connect(&overall, &QTimer::timeout, reply, &QNetworkReply::abort);
+    if (stream) overall.start(test ? 60000 : 600000);
     QTimer cancellation;
     if (options.canceled) {
       QObject::connect(&cancellation, &QTimer::timeout, reply, [&] {
@@ -821,6 +827,7 @@ QString complete(Database &db, const Arr &messages, bool test, const CompletionO
           eventStream = stream && status >= 200 && status < 300 &&
                         reply->rawHeader("Content-Type").toLower().startsWith("text/event-stream");
           if (eventStream) {
+            if (timer.isActive()) timer.start();
             events.feed(bytes);
             if (events.done()) {
               loop.quit();
@@ -841,7 +848,7 @@ QString complete(Database &db, const Arr &messages, bool test, const CompletionO
       loop.exec();
     consume();
     auto status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    const bool timedOut = !timer.isActive();
+    const bool timedOut = !timer.isActive() || (stream && !overall.isActive());
     auto error = reply->error();
     reply->deleteLater();
     require(!options.canceled || !options.canceled(), 409, "解析已取消。");

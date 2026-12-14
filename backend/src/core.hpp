@@ -119,6 +119,7 @@ bool researchRoutes(Context &);
 bool wikiRoutes(Context &);
 void initializeWiki(Database &);
 void initializePdf(Database &);
+void initializeSearch(Database &);
 struct PdfWorker {
   PdfWorker();
   ~PdfWorker();

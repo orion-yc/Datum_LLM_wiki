@@ -19,6 +19,8 @@ try {
   }
   const needle = '边界条件';
   const doc = await upload('查找.md', '# 闭区间\n先考虑边界条件，再检查边界条件是否包含最后一个元素。');
+  const longDoc = await upload('长文档.md', Array.from({ length: 60 }, (_, i) =>
+    `# 阅读章节 ${i + 1}\n原文标记 ${i + 1}。`).join('\n'));
   const pdf = await PDFDocument.create();
   pdf.addPage().drawText('First page ends here.');
   pdf.addPage().drawText('Second page starts here.');
@@ -107,8 +109,27 @@ try {
   await button(page.getByRole('dialog', { name: '解除这条原文关联？' }), '解除关联').click();
   await button(side, '解除关联').waitFor({ state: 'hidden' });
   assert.equal((await detail(twoPages.id)).knowledge_links.length, 0);
+
+  const longSourceRequests = [];
+  page.on('request', request => {
+    if (new URL(request.url()).pathname.startsWith('/api/sources/' + longDoc.id))
+      longSourceRequests.push(new URL(request.url()));
+  });
+  await page.goto(server.base + '/#/library/' + longDoc.id);
+  const reading = page.locator('.reading-paper');
+  await reading.getByText('原文标记 24。', { exact: true }).waitFor();
+  assert.equal(await reading.getByText('原文标记 25。', { exact: true }).count(), 0);
+  await page.waitForFunction(() => performance.getEntriesByType('resource')
+    .filter(entry => entry.name.endsWith('/status')).length >= 2);
+  assert.equal(longSourceRequests.filter(url => url.searchParams.has('reader_page')).length, 1);
+  await button(page, '下一组').click();
+  await reading.getByText('原文标记 25。', { exact: true }).waitFor();
+  await page.getByLabel('片段', { exact: true }).fill('57');
+  await button(page, '跳转').click();
+  await reading.getByText('原文标记 57。', { exact: true }).waitFor();
+  assert.equal(await reading.getByText('原文标记 25。', { exact: true }).count(), 0);
   assert.deepEqual(errors, []);
-  console.log('✓ Markdown 重复原句的第二处划选、笔记刷新定位、PDF 跨页知识关联和解除');
+  console.log('✓ 正文按页段加载、状态独立轮询、笔记定位、PDF 跨页知识关联和解除');
 } finally {
   await browser?.close();
   await server.close();

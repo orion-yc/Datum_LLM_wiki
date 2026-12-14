@@ -37,8 +37,9 @@ try {
   ].join('\n');
   async function verifyMath(scope) {
     const latex = scope.locator('.katex annotation[encoding="application/x-tex"]');
-    await visible(scope.locator('.katex .katex-html').first());
-    assert.deepEqual((await latex.allTextContents()).map(t => t.trim()), [dilation, String.raw`\frac{a}{b}`, 'x_i', 'x^2']);
+    const formulas = [dilation, String.raw`\frac{a}{b}`, 'x_i', 'x^2'];
+    await scope.locator('.katex .katex-html').nth(formulas.length - 1).waitFor({ state: 'visible' });
+    assert.deepEqual((await latex.allTextContents()).map(t => t.trim()), formulas);
     assert.equal(await scope.locator('.katex-display').count(), 2);
     await page.evaluate(() => document.fonts.ready);
     assert.ok(await page.evaluate(() => [...document.fonts].some(face => face.family.includes('KaTeX') && face.status === 'loaded')), '公式使用站点提供的数学字体');
@@ -159,7 +160,33 @@ try {
   await page.getByLabel('关联知识页', { exact: true }).selectOption(id); await page.getByRole('button', { name: '保存知识页草稿', exact: true }).click(); await visible(page.getByRole('heading', { name: '区间不变量备忘', exact: true }));
   await page.locator('.wiki-side').getByRole('button', { name: /查找边界实践 boundarybridgealias/ }).click(); await visible(page.locator('.wiki-side').getByRole('button', { name: /区间不变量备忘/ }));
   await page.getByRole('button', { name: '历史版本', exact: true }).click(); await visible(dialog('知识页版本记录')); await page.getByRole('button', { name: '关闭窗口', exact: true }).click();
-  await nav('知识 Wiki'); await page.getByRole('button', { name: /质量检查/ }).click(); await visible(page.getByRole('heading', { name: '知识库质量检查', exact: true })); await visible(page.getByText('草稿待整理与核对，尚未用于辅助问答检索。', { exact: true })); await page.screenshot({ path: join(out, 'wiki-audit.png'), fullPage: true });
+  const issueSystem = (await server.request('/api/wiki/systems', {method:'POST',body:{title:'质量检查测试'}})).data;
+  const potentialDuplicate = async title => {
+    const result = await server.request('/api/wiki',{method:'POST',body:{title,kind:'concept',system_id:issueSystem.id,body:'',citations:[],related_ids:[]}});
+    assert.equal(result.status,201,JSON.stringify(result.data));
+    return result.data;
+  };
+  await potentialDuplicate('候选对照页');
+  const candidate = await potentialDuplicate('候选 对照页');
+  await nav('知识 Wiki');
+  await page.reload();
+  await page.getByRole('button', { name: /质量检查/ }).click(); await visible(page.getByRole('heading', { name: '知识库质量检查', exact: true })); await visible(page.getByText('草稿待整理与核对，尚未用于辅助问答检索。', { exact: true }).first()); await page.screenshot({ path: join(out, 'wiki-audit.png'), fullPage: true });
+  await page.getByLabel('问题类型', { exact: true }).selectOption('draft');
+  await visible(page.getByText('草稿待整理与核对，尚未用于辅助问答检索。', { exact: true }).first());
+  await page.getByLabel('优先级', { exact: true }).selectOption('high');
+  assert.equal(await page.getByText('草稿待整理与核对，尚未用于辅助问答检索。', { exact: true }).count(), 0);
+  await page.getByLabel('优先级', { exact: true }).selectOption('all');
+  await page.getByLabel('检查范围', { exact: true }).selectOption(issueSystem.id);
+  await page.getByLabel('问题类型', { exact: true }).selectOption('duplicate-title');
+  const issue = page.locator('.wiki-review-row').filter({
+    has: page.getByRole('link',{name:'候选对照页',exact:true})
+  });
+  await issue.getByText('查看同名候选页（1）',{exact:true}).click();
+  await issue.getByRole('link',{name:'候选 对照页',exact:true}).click();
+  await page.waitForURL('**/#/wiki/' + candidate.id);
+  await visible(page.getByRole('heading',{name:'候选 对照页',exact:true}));
+  await page.goBack();
+  await visible(page.getByRole('heading',{name:'知识库质量检查',exact:true}));
   console.log('✓ 网页手动建页、证据选择、关联与反向链接、历史查看和质量检查');
   await nav('和知识对话'); await page.getByLabel('输入学习问题', { exact: true }).fill('boundarybridgealias'); await page.getByRole('button', { name: '发送问题', exact: true }).click(); await visible(page.getByText('经由知识 Wiki 定位原文', { exact: true }));
   await page.locator('.wiki-trace button').first().click(); await visible(page.getByRole('heading', { name: '查找边界实践 boundarybridgealias', exact: true }));
@@ -200,6 +227,17 @@ try {
   for (const target of removable) assert.equal((await server.request('/api/wiki/' + target)).data.system_id, system.id);
   await page.getByRole('button', { name: '批量管理', exact: true }).click();
   await page.getByLabel('全选筛选结果', { exact: true }).check();
+  await page.getByRole('button', { name: '移入体系', exact: true }).click();
+  const moveDialog = page.getByRole('dialog', { name: '移动 2 篇知识页', exact: true });
+  const targetSystem = moveDialog.getByLabel('目标体系', { exact: true });
+  const currentSystem = targetSystem.getByRole('option', { name: /测试索引.*已在此体系/ });
+  assert.equal(await currentSystem.getAttribute('value'), system.id);
+  const confirmMove = moveDialog.getByRole('button', { name: '确认移动', exact: true });
+  if (!(await currentSystem.isDisabled())) await targetSystem.selectOption(system.id);
+  assert.ok(await confirmMove.isDisabled());
+  await targetSystem.selectOption('unassigned');
+  assert.ok(await confirmMove.isEnabled());
+  await moveDialog.getByRole('button', { name: '取消', exact: true }).click();
   const removeSelected = page.getByRole('button', { name: '删除所选知识页', exact: true });
   await removeSelected.click();
   const confirmBatch = page.getByRole('dialog', { name: '删除这 2 篇知识页？' });
@@ -215,9 +253,86 @@ try {
   await page.getByRole('button', { name: '全部知识页', exact: true }).click();
   await visible(page.getByRole('heading', { name: '查找边界实践 boundarybridgealias', exact: true }));
   console.log('✓ 筛选后的两篇 Wiki 全选、取消、确认批量删除，刷新后其余页面可读');
+  const source = (await server.request('/api/sources/' + sources.find(item => item.title === '查找教材').id)).data;
+  const createPublishDraft = async (title, citations) => {
+    const saved = await server.request('/api/wiki', { method: 'POST', body: {
+      title, kind: 'concept', system_id: system.id, body: '根据来源核对流程。[1]', citations, related_ids: [],
+    } });
+    assert.equal(saved.status, 201, JSON.stringify(saved.data));
+    return saved.data;
+  };
+  const readyToPublish = await createPublishDraft('批量发布测试 · 已核对', [
+    { source_id: source.id, chunk_id: source.chunks[0].id },
+  ]);
+  const needsEvidence = await createPublishDraft('批量发布测试 · 待补证据', []);
+  await page.goto(server.base + '/#/wiki?system=' + system.id);
+  await page.reload();
+  await visible(page.getByRole('heading', { name: readyToPublish.title, exact: true }));
+  await page.getByRole('button', { name: '批量管理', exact: true }).click();
+  const publishButton = page.getByRole('button', { name: '批量核对并发布', exact: true });
+  assert.ok(await publishButton.isDisabled());
+  await page.getByLabel('全选筛选结果', { exact: true }).check();
+  await publishButton.click();
+  const publishDialog = dialog('批量核对并发布');
+  await visible(publishDialog.getByRole('link', { name: readyToPublish.title, exact: true }));
+  await visible(publishDialog.getByRole('link', { name: needsEvidence.title, exact: true }));
+  await visible(publishDialog.getByText('发布前请补充正文和原文证据。', { exact: true }));
+  assert.equal((await server.request('/api/wiki/' + readyToPublish.id)).data.status, 'draft');
+  await publishDialog.getByRole('button', { name: '确认发布 1 篇', exact: true }).click();
+  await visible(page.getByText('已发布 1 篇知识页', { exact: true }));
+  await page.getByRole('button', { name: '完成', exact: true }).click();
+  assert.equal((await server.request('/api/wiki/' + readyToPublish.id)).data.status, 'published');
+  assert.equal((await server.request('/api/wiki/' + needsEvidence.id)).data.status, 'draft');
+  console.log('✓ 批量核对先显示校验结果，确认后发布合格草稿');
+
+  const emptySystem = (await server.request('/api/wiki/systems', {
+    method: 'POST', body: { title: '批量删除测试空体系' }
+  })).data;
+  await page.getByRole('button', { name: '返回体系目录', exact: true }).click();
+  await page.reload();
+  const systemCard = page.getByRole('button', { name: `打开体系「${system.title}」`, exact: true });
+  await visible(systemCard);
+  assert.equal(await page.getByRole('button', { name: /^删除体系/ }).count(), 0);
+  await page.getByRole('button', { name: '批量管理', exact: true }).click();
+  const selectSystem = name => page.getByRole('checkbox', { name: `选择体系「${name}」`, exact: true });
+  assert.ok(await selectSystem('待归类').isDisabled());
+  const deleteSelectedSystems = page.getByRole('button', { name: '删除所选体系', exact: true });
+  assert.ok(await deleteSelectedSystems.isDisabled());
+  await page.getByLabel('全选体系', { exact: true }).check();
+  assert.ok(await selectSystem(system.title).isChecked());
+  await page.getByLabel('全选体系', { exact: true }).uncheck();
+  await selectSystem(system.title).click();
+  await selectSystem(emptySystem.title).click();
+  await deleteSelectedSystems.click();
+  const deleteSystemDialog = dialog('批量删除体系');
+  await visible(deleteSystemDialog.getByText(/2 篇知识页和 0 本书的目录.*待归类/));
+  await visible(deleteSystemDialog.getByText(emptySystem.title, { exact: true }));
+  assert.equal(new URL(page.url()).hash, '#/wiki');
+  await deleteSystemDialog.getByRole('button', { name: '取消', exact: true }).click();
+  assert.ok(await selectSystem(system.title).isChecked());
+  assert.equal((await server.request('/api/wiki/' + readyToPublish.id)).data.system_id, system.id);
+  await deleteSelectedSystems.click();
+  await deleteSystemDialog.getByRole('button', { name: '确认删除 2 个体系', exact: true }).click();
+  await deleteSystemDialog.waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: '取消批量管理', exact: true }).click();
+  await visible(page.getByRole('button', { name: '打开体系「待归类」', exact: true }));
+  assert.equal(await systemCard.count(), 0);
+  assert.equal(await page.getByRole('button', { name: `打开体系「${emptySystem.title}」`, exact: true }).count(), 0);
+  assert.equal(new URL(page.url()).hash, '#/wiki');
+  await page.getByRole('button', { name: '打开体系「待归类」', exact: true }).click();
+  await page.waitForURL('**/#/wiki?system=unassigned');
+  await visible(page.getByRole('heading', { name: readyToPublish.title, exact: true }));
+  await visible(page.getByRole('heading', { name: needsEvidence.title, exact: true }));
+  const remainingSystems = (await server.request('/api/wiki/systems')).data;
+  assert.ok(!remainingSystems.some(item => [system.id, emptySystem.id].includes(item.id)));
+  console.log('✓ 体系批量管理支持全选、取消、确认删除多个体系与知识页归档');
+
   const invite = (await server.request('/api/team/invitations', { method: 'POST', body: { role: 'viewer' } })).data;
   const mobileContext = await browser.newContext({ viewport: { width: 390, height: 844 }, locale: 'zh-CN' }), mobile = await mobileContext.newPage(); mobile.on('pageerror', e => errors.push(e.message));
   await mobile.goto(`${server.base}/#/join?token=${invite.token}`); await mobile.getByLabel('成员账号', { exact: true }).fill('wikiviewer'); await mobile.getByLabel('显示姓名', { exact: true }).fill('Wiki 只读者'); await mobile.getByLabel('设置访问密码', { exact: true }).fill('viewer-browser-password'); await mobile.getByLabel('确认访问密码', { exact: true }).fill('viewer-browser-password'); await mobile.getByRole('button', { name: '创建账号并加入团队', exact: true }).click(); await visible(mobile.getByRole('heading', { name: '成员与权限', exact: true }));
+  await mobile.goto(`${server.base}/#/wiki`);
+  await visible(mobile.getByRole('button', { name: `打开体系「${issueSystem.title}」`, exact: true }));
+  assert.equal(await mobile.getByRole('button', { name: '批量管理', exact: true }).count(), 0);
   await mobile.goto(`${server.base}/#/wiki/${id}`); await visible(mobile.getByRole('heading', { name: '查找边界实践 boundarybridgealias', exact: true })); assert.equal(await mobile.getByRole('button', { name: '编辑知识页', exact: true }).count(), 0); assert.equal(await mobile.getByRole('button', { name: '核对并发布', exact: true }).count(), 0); assert.ok(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
   await mobile.getByRole('button', { name: '历史版本', exact: true }).click(); await visible(mobile.getByRole('dialog', { name: '知识页版本记录', exact: true })); await mobile.getByRole('button', { name: '关闭窗口', exact: true }).click(); await mobile.screenshot({ path: join(out, 'wiki-mobile-readonly.png'), fullPage: true });
   console.log('✓ Wiki 手机阅读、代码与证据布局、只读权限和历史窗口关闭');

@@ -87,6 +87,7 @@ test('章节试生成立即返回任务，可重试查询、重复提交和失�
   const failed = await f.waitForStatus('failed');
   assert.equal(failed.id,id);
   assert.match(failed.error,/503/);
+  assert.equal(f.modelCalls.length,2);
   f.fail(false);
   assert.ok((await f.post({action:'resume_job',job_id:id})).status < 300);
   await f.waitForStatus('done');
@@ -120,6 +121,9 @@ test('长章暂停于批次边界，服务重启后保留任务编号、章节�
   await f.waitForStatus('done');
   assert.equal(f.modelCalls.length,2);
   assert.equal(f.modelCalls[1].previousNotes,'已读前一批原文。');
+  assert.equal(f.modelCalls[0].evidence,undefined);
+  assert.equal(f.modelCalls[0].related_candidates,undefined);
+  assert.equal(f.modelCalls[1].evidence.length,24);
   const readings = f.modelCalls.flatMap(input => input.reading.map(row => row.page));
   assert.deepEqual(readings,Array.from({length:25},(_,i)=>i+1));
   assert.equal((await f.app.request('/api/wiki')).data.length,1);

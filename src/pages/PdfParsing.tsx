@@ -3,21 +3,21 @@ import { Check, RotateCw, Sparkles, X } from 'lucide-react';
 import { api, post, useData } from '../api';
 import { Badge, Button, ErrorBox, Field, Modal, Notice, Progress, RichText, useApp } from '../ui';
 import { OriginalPageLink, PdfFigures } from './PdfFigures';
-import type { PdfParseJob, Settings, Source } from '../types';
+import type { PdfParseJob, Settings, Source, SourceStatus } from '../types';
 
 const STATUS: Record<PdfParseJob['status'], string> = {
   paused: '已暂停', queued: '排队中', running: '正在逐页解析', ready: '待核查采用', applied: '已采用',
   failed: '解析未完成', cancelled: '已停止',
 };
 type ParsePage = NonNullable<PdfParseJob['pages']>[number];
-export default function PdfParsing({ source }: { source: Source }) {
+export default function PdfParsing({ source, liveStatus }: { source: Source; liveStatus?: SourceStatus | null }) {
   const { canEdit, refresh } = useApp();
   const [open, setOpen] = useState(false);
-  const job = source.ai_parse?.id ? source.ai_parse : null;
+  const job = liveStatus ? liveStatus.ai_parse : source.ai_parse;
   return <><section className="panel pdf-parse-panel">
     <div className="section-heading"><div><h3><Sparkles size={17} />PDF 版面解析</h3>
       <p className="muted small">{source.ai_pages ? `已采用 AI 解析：${source.ai_pages} 页。` : '逐页恢复阅读顺序。'} 增量解析默认复用已有结果，只处理缺失页面。</p></div>
-      {job && <Badge tone={job.status === 'failed' ? 'orange' : job.status === 'applied' ? 'mint' : 'purple'}>{STATUS[job.status]}</Badge>}
+      {job?.id && <Badge tone={job.status === 'failed' ? 'orange' : job.status === 'applied' ? 'mint' : 'purple'}>{STATUS[job.status]}</Badge>}
     </div>
     <div className="button-row">{(canEdit || job) && <Button variant="secondary" onClick={() => setOpen(true)}><Sparkles size={15} />{job && ['queued', 'running', 'paused', 'ready'].includes(job.status) ? '查看 AI 解析' : 'AI 版面解析'}</Button>}
       {job && ['queued', 'running'].includes(job.status) && <span className="muted small">已完成 {job.completed_pages} / {job.last_page - job.first_page + 1} 页 · 关闭页面后继续处理</span>}

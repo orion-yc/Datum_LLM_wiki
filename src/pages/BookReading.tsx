@@ -8,13 +8,22 @@ import './BookReading.css';
 type Entry = BookDirectoryData['entries'][number];
 type Position = { book: BookDirectoryData; index: number; system: string; directory: string };
 
-export function useBookPosition(id: string, pageSystem?: string | null): Position | null {
+export function useBookPosition(id: string, pageSystem: string | null | undefined): Position | null {
   const {revision, user} = useApp();
   const {query} = useRoute();
-  const system = (query.get("book") && query.get("system")) || pageSystem;
-  const {data} = useData<BookDirectoryData[]>(system ? '/api/wiki/systems/' + system + '/books' : null, revision);
-  const matches = data?.filter(book => book.entries.some(entry => entry.wiki_id === id));
-  const book = matches?.find(item => item.source_id === query.get('book')) ?? matches?.[0];
+  const source = query.get('book');
+  const pageScope = pageSystem === undefined ? null : (pageSystem || 'unassigned');
+  const linkedScope = source ? query.get('system') : null;
+  const primaryScope = linkedScope || pageScope;
+  const booksPath = (scope: string) => '/api/wiki/systems/' + encodeURIComponent(scope) + '/books';
+  const {data, error} = useData<BookDirectoryData[]>(primaryScope ? booksPath(primaryScope) : null, revision);
+  const containsPage = (book: BookDirectoryData) => book.entries.some(entry => entry.wiki_id === id);
+  const matches = data?.filter(containsPage);
+  const primaryBook = matches?.find(item => item.source_id === source) ?? matches?.[0];
+  const fallbackScope = !primaryBook && (data || error) && pageScope !== primaryScope ? pageScope : null;
+  const {data: fallback} = useData<BookDirectoryData[]>(fallbackScope ? booksPath(fallbackScope) : null, revision);
+  const book = primaryBook ?? fallback?.find(item => item.source_id === source && containsPage(item)) ?? fallback?.find(containsPage);
+  const system = primaryBook ? primaryScope : fallbackScope;
   useEffect(() => {
     if (book) rememberBookPage(book.source_id, id, user?.id);
   }, [book, id, user?.id]);

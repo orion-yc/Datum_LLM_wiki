@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { BookOpen, LayoutDashboard, Library as LibraryIcon, Brain, Route, MessageSquare, GraduationCap, Settings2, Search, Plus, LogOut, ChevronRight, ArrowUpRight, Menu, X, Sparkles, CheckCircle2, AlertCircle, ShieldCheck, ArrowRight, Eye, EyeOff, FileText, Command } from 'lucide-react';
-import { api, useData, post, navigate, useRoute, fileSize } from './api';
+import { api, ApiError, useData, post, navigate, useRoute, fileSize } from './api';
 import { AppContext, Button, Modal, Loading, ErrorBox, Field, Empty } from './ui';
 import type { Source, Chunk, Knowledge, Dashboard, WikiPage } from './types';
 import Home from './pages/Home';
@@ -37,18 +37,61 @@ export default function App() {
   const route = useRoute();
   const refresh = useCallback(() => setRevision(n => n + 1), []);
   const notify = useCallback((text: string, kind: 'success' | 'error' = 'success') => setToast({ text, kind }), []);
-  const checkAuth = useCallback(async () => { try { setAuth(await api('/api/auth')); setAuthError(''); } catch (e) { setAuthError((e as Error).message); } }, []);
-  useEffect(() => { void checkAuth(); const expired = () => { setAuth(a => a ? { ...a, authenticated: false } : null); }; window.addEventListener('auth-expired', expired); return () => window.removeEventListener('auth-expired', expired); }, [checkAuth]);
-  useEffect(() => { if (!auth?.authenticated) return; void checkAuth(); const timer = setInterval(() => void checkAuth(), 30000); return () => clearInterval(timer); }, [revision, auth?.authenticated, checkAuth]);
+  const authCheck = useRef<AbortController | null>(null);
+  const checkAuth = useCallback(async () => {
+    authCheck.current?.abort();
+    const controller = new AbortController();
+    authCheck.current = controller;
+    try {
+      const next = await api<AuthState>('/api/auth', { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      setAuth(next);
+      setAuthError('');
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (error instanceof ApiError && error.status === 401) {
+        setAuth(previous => ({ initialized: true, teamName: previous?.teamName ?? '', authenticated: false }));
+        setAuthError('');
+      } else {
+        setAuthError((error as Error).message);
+      }
+    } finally {
+      if (authCheck.current === controller) authCheck.current = null;
+    }
+  }, []);
+  const expireSession = useCallback(() => {
+    authCheck.current?.abort();
+    setAuth(previous => previous ? { ...previous, authenticated: false } : null);
+    setAuthError('');
+  }, []);
+  useEffect(() => {
+    void checkAuth();
+    window.addEventListener('auth-expired', expireSession);
+    return () => {
+      authCheck.current?.abort();
+      window.removeEventListener('auth-expired', expireSession);
+    };
+  }, [checkAuth, expireSession]);
+  useEffect(() => {
+    if (!auth?.authenticated) return;
+    const refreshAuth = () => { if (!authCheck.current) void checkAuth(); };
+    refreshAuth();
+    const timer = setInterval(refreshAuth, 30000);
+    window.addEventListener('online', refreshAuth);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('online', refreshAuth);
+    };
+  }, [revision, auth?.authenticated, checkAuth]);
   useEffect(() => { const onKey = (e: KeyboardEvent) => { if ((e.metaKey || e.ctrlKey) && e.key === 'k') { e.preventDefault(); if (auth?.authenticated) setSearchOpen(v => !v); } }; window.addEventListener('keydown', onKey); return () => window.removeEventListener('keydown', onKey); }, [auth?.authenticated]);
   useEffect(() => { if (!toast) return; const timer = setTimeout(() => setToast(null), toast.kind === 'error' ? 7000 : 4200); return () => clearTimeout(timer); }, [toast]);
   useEffect(() => { setMobileNav(false); document.title = `${navigation.find(n => n.id === route.page)?.label || (route.page === 'settings' ? '空间设置' : '知序')} · 知序`; }, [route.pathname]);
   const { data: dashboard } = useData<Dashboard>(auth?.authenticated ? '/api/dashboard' : null, revision);
-  if (authError) return <div className="boot-error"><Brand /><ErrorBox message={authError} retry={checkAuth} /></div>;
+  if (!auth && authError) return <div className="boot-error"><Brand /><ErrorBox message={authError} retry={checkAuth} /></div>;
   if (!auth) return <div className="boot-loading"><Brand /><Loading /></div>;
   if (!auth.authenticated || route.page === 'join') return <Auth initialized={auth.initialized} onComplete={checkAuth} token={route.page === 'join' ? route.query.get('token') || undefined : undefined} />;
   const canEdit = auth.user?.role !== 'viewer', isAdmin = ['owner','admin'].includes(auth.user?.role || '');
-  return <AppContext.Provider value={{ revision, refresh, notify, upload: () => setUploadOpen(true), user: auth.user, canEdit, isAdmin }}><div className="app-shell">{mobileNav && <div className="nav-scrim" onClick={() => setMobileNav(false)} />}<aside className={`sidebar ${mobileNav ? 'mobile-open' : ''}`}><Brand /><div className="workspace-label"><span className="workspace-dot" />{auth.teamName}<span className="workspace-private">{ROLE_LABELS[auth.user?.role || 'viewer']}</span></div><div className="nav-label">学习工作台</div><nav aria-label="主要功能">{navigation.map(item => <button key={item.id} className={`nav-item ${route.page === item.id ? 'active' : ''}`} onClick={() => navigate(item.path)}><item.icon size={19} strokeWidth={1.7} /><span>{item.label}</span>{item.id === 'practice' && Boolean(dashboard?.stats.due) && <span className="nav-count">{dashboard?.stats.due}</span>}{route.page === item.id && <span className="nav-active-dot" />}</button>)}</nav><div className="nav-divider" /><button className={`nav-item ${route.page === 'settings' ? 'active' : ''}`} onClick={() => navigate('/settings')}><Settings2 size={19} strokeWidth={1.7} /><span>空间设置</span></button><div className="sidebar-bottom"><div className="sidebar-note"><div><Sparkles size={18} /><span>把时间，留给理解</span></div><p>一点阅读，一点实践。<br />你的知识，正在慢慢生长。</p><button onClick={() => navigate('/plans')}>规划下一步<ArrowUpRight size={14} /></button></div><div className="sidebar-storage"><span>我的资料空间</span><span>{fileSize(dashboard?.stats.storage || 0)}</span></div><div className="user-area"><div className="user-avatar">知</div><div><strong>{auth.user?.name}</strong><small><span className={`status-dot ${dashboard?.model.configured ? 'connected' : ''}`} />{dashboard?.model.configured ? '模型已连接配置' : '本地资料模式'}</small></div><button className="icon-button" aria-label="退出登录" title="退出登录" onClick={async () => { try { await post('/api/auth/logout'); setAuth({ initialized: true, authenticated: false }); } catch (e) { notify((e as Error).message, 'error'); } }}><LogOut size={16} /></button></div></div></aside><div className="main-shell"><header className="topbar"><button className="icon-button mobile-menu" aria-label="展开导航" onClick={() => setMobileNav(!mobileNav)}><Menu size={21} /></button><div className="breadcrumb"><span>{auth.teamName}</span><ChevronRight size={13} /><strong>{navigation.find(n => n.id === route.page)?.label || '空间设置'}</strong></div><div className="topbar-actions"><button className="global-search" onClick={() => setSearchOpen(true)}><Search size={17} /><span>搜索你的知识…</span><kbd>Ctrl K</kbd></button><div className="topbar-separator" /><button disabled={!canEdit} className="top-add" onClick={() => setUploadOpen(true)} aria-label="添加资料"><Plus size={18} /></button><div className="top-avatar" aria-hidden="true">知</div></div></header><main className={`page-content ${!canEdit ? 'readonly-mode' : ''} ${route.page === 'library' && route.id ? 'reader-page' : ''}`} key={route.page}>{!canEdit && <div className="readonly-banner">你正在以只读成员身份浏览团队空间。</div>}{route.page === 'home' ? <Home /> : route.page === 'library' ? route.id ? <Reader key={route.id} sourceId={route.id} chunkId={route.query.get('chunk')} linkId={route.query.get('link')} from={route.query.get('from')} /> : <Library /> : route.page === 'projects' ? <Projects key={route.id} id={route.id} query={route.query} /> : route.page === 'wiki' ? <Wiki key={route.query.get('system') || 'wiki'} bookKey={route.query.get('book')} cardsView={route.query.get('view') === 'cards'} id={route.id} sourceId={route.query.get('source')} systemKey={route.query.get('system')} /> : route.page === 'knowledge' ? <KnowledgePage focus={route.query.get('focus')} /> : route.page === 'plans' ? <Plans /> : route.page === 'chat' ? <Chat conversationId={route.id} /> : route.page === 'practice' ? <PracticePage initialKnowledge={route.query.get('knowledge')} /> : route.page === 'papers' ? <Papers comparisonId={route.id} /> : route.page === 'team' ? <TeamPage /> : route.page === 'settings' ? <Settings /> : <Empty title="没有找到这个页面" text="回到学习首页，继续自己的积累。" action={<Button onClick={() => navigate('/')}>返回首页</Button>} />}</main><footer className="app-footer"><span>知序 · 让每一次学习都有迹可循</span><span>Collect. Connect. Grow.</span></footer></div></div>{uploadOpen && <UploadModal onClose={() => setUploadOpen(false)} />}{searchOpen && <SearchModal onClose={() => setSearchOpen(false)} />}{toast && <div className={`toast ${toast.kind}`} role={toast.kind === 'error' ? 'alert' : 'status'}>{toast.kind === 'error' ? <AlertCircle size={19} /> : <CheckCircle2 size={19} />}<span>{toast.text}</span><button aria-label="关闭提示" onClick={() => setToast(null)}><X size={16} /></button></div>}</AppContext.Provider>;
+  return <AppContext.Provider value={{ revision, refresh, notify, upload: () => setUploadOpen(true), user: auth.user, canEdit, isAdmin }}><div className="app-shell">{mobileNav && <div className="nav-scrim" onClick={() => setMobileNav(false)} />}<aside className={`sidebar ${mobileNav ? 'mobile-open' : ''}`}><Brand /><div className="workspace-label"><span className="workspace-dot" />{auth.teamName}<span className="workspace-private">{ROLE_LABELS[auth.user?.role || 'viewer']}</span></div><div className="nav-label">学习工作台</div><nav aria-label="主要功能">{navigation.map(item => <button key={item.id} className={`nav-item ${route.page === item.id ? 'active' : ''}`} onClick={() => navigate(item.path)}><item.icon size={19} strokeWidth={1.7} /><span>{item.label}</span>{item.id === 'practice' && Boolean(dashboard?.stats.due) && <span className="nav-count">{dashboard?.stats.due}</span>}{route.page === item.id && <span className="nav-active-dot" />}</button>)}</nav><div className="nav-divider" /><button className={`nav-item ${route.page === 'settings' ? 'active' : ''}`} onClick={() => navigate('/settings')}><Settings2 size={19} strokeWidth={1.7} /><span>空间设置</span></button><div className="sidebar-bottom"><div className="sidebar-note"><div><Sparkles size={18} /><span>把时间，留给理解</span></div><p>一点阅读，一点实践。<br />你的知识，正在慢慢生长。</p><button onClick={() => navigate('/plans')}>规划下一步<ArrowUpRight size={14} /></button></div><div className="sidebar-storage"><span>我的资料空间</span><span>{fileSize(dashboard?.stats.storage || 0)}</span></div><div className="user-area"><div className="user-avatar">知</div><div><strong>{auth.user?.name}</strong><small><span className={`status-dot ${dashboard?.model.configured ? 'connected' : ''}`} />{dashboard?.model.configured ? '模型已连接配置' : '本地资料模式'}</small></div><button className="icon-button" aria-label="退出登录" title="退出登录" onClick={async () => { try { await post('/api/auth/logout'); expireSession(); } catch (e) { notify((e as Error).message, 'error'); } }}><LogOut size={16} /></button></div></div></aside><div className="main-shell"><header className="topbar"><button className="icon-button mobile-menu" aria-label="展开导航" onClick={() => setMobileNav(!mobileNav)}><Menu size={21} /></button><div className="breadcrumb"><span>{auth.teamName}</span><ChevronRight size={13} /><strong>{navigation.find(n => n.id === route.page)?.label || '空间设置'}</strong></div><div className="topbar-actions"><button className="global-search" onClick={() => setSearchOpen(true)}><Search size={17} /><span>搜索你的知识…</span><kbd>Ctrl K</kbd></button><div className="topbar-separator" /><button disabled={!canEdit} className="top-add" onClick={() => setUploadOpen(true)} aria-label="添加资料"><Plus size={18} /></button><div className="top-avatar" aria-hidden="true">知</div></div></header><main className={`page-content ${!canEdit ? 'readonly-mode' : ''} ${route.page === 'library' && route.id ? 'reader-page' : ''}`} key={route.page}>{authError ? <ErrorBox message="暂时无法确认登录状态。页面会在恢复连接后自动检查。" retry={checkAuth} /> : null}{!canEdit && <div className="readonly-banner">你正在以只读成员身份浏览团队空间。</div>}{route.page === 'home' ? <Home /> : route.page === 'library' ? route.id ? <Reader key={route.id} sourceId={route.id} chunkId={route.query.get('chunk')} page={route.query.get('page')} linkId={route.query.get('link')} from={route.query.get('from')} /> : <Library /> : route.page === 'projects' ? <Projects key={route.id} id={route.id} query={route.query} /> : route.page === 'wiki' ? <Wiki key={route.query.get('system') || 'wiki'} bookKey={route.query.get('book')} cardsView={route.query.get('view') === 'cards'} auditView={route.query.get('audit') === '1'} id={route.id} sourceId={route.query.get('source')} systemKey={route.query.get('system')} /> : route.page === 'knowledge' ? <KnowledgePage focus={route.query.get('focus')} /> : route.page === 'plans' ? <Plans /> : route.page === 'chat' ? <Chat conversationId={route.id} /> : route.page === 'practice' ? <PracticePage initialKnowledge={route.query.get('knowledge')} /> : route.page === 'papers' ? <Papers comparisonId={route.id} /> : route.page === 'team' ? <TeamPage /> : route.page === 'settings' ? <Settings /> : <Empty title="没有找到这个页面" text="回到学习首页，继续自己的积累。" action={<Button onClick={() => navigate('/')}>返回首页</Button>} />}</main><footer className="app-footer"><span>知序 · 让每一次学习都有迹可循</span><span>Collect. Connect. Grow.</span></footer></div></div>{uploadOpen && <UploadModal onClose={() => setUploadOpen(false)} />}{searchOpen && <SearchModal onClose={() => setSearchOpen(false)} />}{toast && <div className={`toast ${toast.kind}`} role={toast.kind === 'error' ? 'alert' : 'status'}>{toast.kind === 'error' ? <AlertCircle size={19} /> : <CheckCircle2 size={19} />}<span>{toast.text}</span><button aria-label="关闭提示" onClick={() => setToast(null)}><X size={16} /></button></div>}</AppContext.Provider>;
 }
 function SearchModal({ onClose }: { onClose: () => void }) {
   const [query, setQuery] = useState(''), [debounced, setDebounced] = useState('');

@@ -60,3 +60,34 @@ test('正文摘录随笔记和关联保存，知识点合并、解除关联和�
   assert.equal((await call(sourcePath, 'DELETE')).status, 200);
   assert.deepEqual((await call('/api/knowledge/' + keep.data.knowledge_id + '/source-links', 'GET')).data, []);
 });
+
+test('阅读按页段加载正文，保留完整目录和跨页选区', async t => {
+  const server = await testServer();
+  t.after(() => server.close());
+  await server.request('/api/auth/setup', { method: 'POST', body: { password: 'reader-window-test' } });
+  const upload = new FormData();
+  const markdown = Array.from({ length: 60 }, (_, i) => `## 标题 ${i + 1}\n阅读内容 ${i + 1}。`).join('\n');
+  upload.append('files', new Blob([markdown]), 'reader.md');
+  const { data } = await server.request('/api/sources/upload', { method: 'POST', raw: upload });
+  const source = await server.ready(data[0].id);
+  const path = '/api/sources/' + source.id;
+  const initial = (await server.request(path + '?reader_page=1')).data;
+  assert.deepEqual(initial.window, { first: 1, last: 24 });
+  assert.equal(initial.chunks.length, 24);
+  assert.equal(initial.directory.length, 60);
+
+  const status = (await server.request(path + '/status')).data;
+  assert.equal(status.status, 'ready');
+  assert.equal(status.parse_revision, initial.parse_revision);
+  assert.equal(status.chunks, undefined);
+  assert.equal(status.directory, undefined);
+
+  const first = source.chunks[23], last = source.chunks[24];
+  const range = new URLSearchParams({ reader_page: '1', chunk: first.id, end_chunk: last.id });
+  const cross = (await server.request(path + '?' + range)).data;
+  assert.deepEqual(cross.window, { first: 1, last: 25 });
+  assert.equal(cross.chunks.at(-1).id, last.id);
+  const jump = (await server.request(path + '?reader_page=1&chunk=' + source.chunks[58].id)).data;
+  assert.deepEqual(jump.window, { first: 49, last: 60 });
+  assert.equal(jump.chunks.length, 12);
+});

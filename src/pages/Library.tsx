@@ -3,7 +3,7 @@ import { Fragment, useRef, useState, useEffect, useMemo } from 'react';
 import { Upload, Plus, Search, FileText, BookOpen, ArrowLeft, Trash2, Pencil, Download, RotateCw, Sparkles, MessageSquare, X, Check, StickyNote, ExternalLink } from 'lucide-react';
 import { api, post, put, remove, useData, navigate, formatDate, fileSize } from '../api';
 import { useApp, Button, PageTitle, Loading, ErrorBox, Empty, Badge, Modal, Field, Progress, IconButton, Confirm, Notice, RichText } from '../ui';
-import { CATEGORIES, type Chunk, type Source, type SourceDetail, type Knowledge, type Note, type Settings } from '../types';
+import { CATEGORIES, type Chunk, type Source, type SourceDetail, type ReaderDetail, type SourceStatus, type Knowledge, type Note, type Settings } from '../types';
 import { KnowledgeEditor } from './Knowledge';
 import { revealSelection, type ReaderSelection } from '../readerSelection';
 import { KnowledgeLinkEditor, SelectionToolbar } from './ReaderAnnotations';
@@ -72,7 +72,13 @@ function pdfReadingPages(chunks: Chunk[], historical = false) {
   });
 }
 
-export function Reader({ sourceId, chunkId, from, linkId }: { sourceId: string; linkId?: string | null; chunkId?: string | null; from?: string | null }) {
+export function Reader({ sourceId, chunkId, from, linkId, page }: {
+  sourceId: string;
+  linkId?: string | null;
+  chunkId?: string | null;
+  from?: string | null;
+  page?: string | null;
+}) {
   const { revision, refresh, notify, canEdit } = useApp();
   const paper = useRef<HTMLElement>(null);
   useEffect(() => () => { window.CSS?.highlights?.delete('reader-quote'); }, []);
@@ -80,14 +86,34 @@ export function Reader({ sourceId, chunkId, from, linkId }: { sourceId: string; 
   const [pendingReveal, setPendingReveal] = useState<ReaderSelection | null>(null);
   const [annotation, setAnnotation] = useState<{ type: 'note' | 'link'; selection: ReaderSelection } | null>(null);
   const [unlink, setUnlink] = useState<SourceDetail['knowledge_links'][number] | null>(null);
-  const lookup = historyRange ? new URLSearchParams({ chunk: historyRange.chunk_id, end_chunk: historyRange.end_chunk_id })
-    : chunkId ? new URLSearchParams({ chunk: chunkId }) : null;
-  const { data: s, error, loading } = useData<SourceDetail>(`/api/sources/${sourceId}${lookup ? `?${lookup}` : ''}`, revision, 3000);
+  const targetPage = Math.max(1, Math.min(2147483647, Math.trunc(Number(page) || 1)));
+  const lookup = new URLSearchParams({ reader_page: String(targetPage) });
+  if (historyRange) {
+    lookup.set('chunk', historyRange.chunk_id);
+    lookup.set('end_chunk', historyRange.end_chunk_id);
+  } else if (chunkId) {
+    lookup.set('chunk', chunkId);
+  }
+  const { data: status } = useData<SourceStatus>(`/api/sources/${sourceId}/status`, revision, 3000);
+  const [contentRevision, setContentRevision] = useState(0);
+  const { data: s, error, loading } = useData<ReaderDetail>(`/api/sources/${sourceId}?${lookup}`, revision + contentRevision);
+  useEffect(() => {
+    if (!s || !status) return;
+    if (status.parse_revision > s.parse_revision || (s.status === 'processing' && status.status !== 'processing'))
+      setContentRevision(value => value + 1);
+  }, [s, status]);
   const { data: knowledge } = useData<Knowledge[]>('/api/knowledge', revision);
   const [tab, setTab] = useState('知识点'), [selected, setSelected] = useState(chunkId || ''), [note, setNote] = useState<Note | 'new' | null>(null), [editingKnowledge, setEditingKnowledge] = useState<Knowledge | 'new' | null>(null), [confirm, setConfirm] = useState(false), [edit, setEdit] = useState(false), [generating, setGenerating] = useState(false), [progressValue, setProgressValue] = useState<number | null>(null);
   const [deletingNote, setDeletingNote] = useState<Note | null>(null);
-  useEffect(() => { setSelected(chunkId || ''); }, [chunkId]);
-  useEffect(() => { if (chunkId && !historyRange && s?.chunks.length) { const timer = setTimeout(() => document.getElementById(`chunk-${chunkId}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 80); return () => clearTimeout(timer); } }, [chunkId, Boolean(s?.chunks.length), historyRange]);
+  useEffect(() => { setSelected(chunkId || ''); }, [chunkId, page]);
+  useEffect(() => {
+    if (loading || !s || historyRange || (!chunkId && !page)) return;
+    const timer = setTimeout(() => {
+      const id = chunkId ? `chunk-${chunkId}` : `reader-page-${Math.min(targetPage, s.pages)}`;
+      document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 80);
+    return () => clearTimeout(timer);
+  }, [chunkId, page, targetPage, loading, s, historyRange]);
   const [organizeOpen, setOrganizeOpen] = useState(false), [focus, setFocus] = useState(''), [organizeError, setOrganizeError] = useState('');
   async function generate() {
     setGenerating(true); setOrganizeError('');
@@ -127,41 +153,56 @@ export function Reader({ sourceId, chunkId, from, linkId }: { sourceId: string; 
   }, [pendingReveal, s]);
   if (loading && !s) return <Loading />;
   if (error || !s) return <ErrorBox message={error} retry={refresh} />;
-  const current = s.chunks.find(c => c.id === selected) || s.chunks[0];
+  const current = s.chunks.find(c => c.id === selected) || s.chunks.find(c => page && c.page === targetPage) || s.chunks[0];
   const displayPages = historicalPages.length ? [...new Map([...pages, ...historicalPages].map(p => [p.number, p])).values()].sort((a,b) => a.number - b.number) : pages;
-  const finalTextPage = displayPages.at(-1)?.number || 0;
-  const imageOnly = s.type === 'pdf' && pages.length === 0;
-  const directory = s.type === 'pdf' ? pages.map(p => p.first) : s.chunks;
+  const finalTextPage = displayPages.at(-1)?.number ?? s.window.first - 1;
+  const imageOnly = s.type === 'pdf' && s.directory.length === 0;
+  const directory = s.directory;
   const links = s.knowledge_links || [];
   const related = knowledge?.filter(k => k.source_id === sourceId || links.some(link => link.knowledge_id === k.id)) || [];
-  const go = (id: string) => { setHistoryRange(null); setPendingReveal(null); setSelected(id); navigate(`/library/${sourceId}?chunk=${id}${from ? `&from=${from}` : ''}`); };
+  function go(target: { chunk: string } | { page: string }) {
+    setHistoryRange(null);
+    setPendingReveal(null);
+    setSelected('chunk' in target ? target.chunk : '');
+    const query = new URLSearchParams(target);
+    if (from) query.set('from', from);
+    navigate(`/library/${sourceId}?${query}`);
+  }
   return <><button className="back-link" onClick={() => navigate(from ? `/chat/${from}` : '/library')}><ArrowLeft size={15} />{from ? '返回学习对话' : '返回资料库'}</button><PageTitle title={s.title} description={`${s.category} · ${s.type === 'pdf' ? 'PDF' : 'Markdown / TXT'} · ${fileSize(s.size)} · ${formatDate(s.created_at)}添加`} action={<div className="button-row"><IconButton label="编辑资料信息" onClick={() => setEdit(true)}><Pencil size={17} /></IconButton><a className="icon-button" href={`/api/sources/${s.id}/file`} download={s.filename} aria-label="下载原始资料" title="下载原始资料"><Download size={17} /></a><IconButton label="删除资料" onClick={() => setConfirm(true)}><Trash2 size={17} /></IconButton></div>} />
-  {s.type === 'pdf' && <PdfParsing source={s} />}
+  {s.type === 'pdf' && <PdfParsing source={s} liveStatus={status} />}
   {current?.active === 0 && <Notice>当前引用来自历史解析版本。原文片段已保留，不会因采用新的 AI 解析而改变。</Notice>}
-  {s.status === 'processing' ? <div className="panel processing-card"><div className="processing-icon"><RotateCw size={30} className="spin" /></div><h2>正在整理这份资料</h2><p>解析正文、保留来源位置，准备好后即可开始阅读。</p><Progress value={s.progress} /><span>{s.progress}%</span></div> : s.status === 'failed' ? <div className="panel"><Empty title="这份资料暂时没有解析成功" text={s.error} action={<Button onClick={async () => { try { await post(`/api/sources/${sourceId}/retry`); refresh(); } catch (e) { notify((e as Error).message, 'error'); } }}><RotateCw size={16} />重新解析</Button>} /></div> : <>
+  {s.status === 'processing' ? <div className="panel processing-card"><div className="processing-icon"><RotateCw size={30} className="spin" /></div><h2>正在整理这份资料</h2><p>解析正文、保留来源位置，准备好后即可开始阅读。</p><Progress value={status?.progress ?? s.progress} /><span>{status?.progress ?? s.progress}%</span></div> : s.status === 'failed' ? <div className="panel"><Empty title="这份资料暂时没有解析成功" text={s.error} action={<Button onClick={async () => { try { await post(`/api/sources/${sourceId}/retry`); refresh(); } catch (e) { notify((e as Error).message, 'error'); } }}><RotateCw size={16} />重新解析</Button>} /></div> : <>
   {imageOnly && <Notice>这份 PDF 可按原页阅读。要整理 Wiki 和知识点，请先使用 AI 版面解析识别并采用正文。</Notice>}
-  <div className="reader-toolbar"><div className="reader-progress"><span>阅读进度</span><input type="range" aria-label="阅读进度" min="0" max="100" value={progressValue ?? s.read_progress} onChange={e => setProgressValue(Number(e.target.value))} /><strong>{progressValue ?? s.read_progress}%</strong>{progressValue !== null && <Button variant="secondary" onClick={() => updateProgress(progressValue)}>保存</Button>}</div><div className="button-row">{s.type === 'pdf' && <a className="text-button" href={`/api/sources/${sourceId}/file#page=${current?.page || 1}`} target="_blank" rel="noreferrer">打开完整 PDF</a>}<Button write variant="secondary" disabled={imageOnly} onClick={() => navigate(`/wiki?source=${sourceId}`)}><BookOpen size={15} />整理到 Wiki</Button><Button write variant="secondary" disabled={imageOnly} onClick={() => { setOrganizeError(''); setOrganizeOpen(true); }}><Sparkles size={15} />整理知识点</Button><Button onClick={async () => { try { const c = await post('/api/conversations', { source_id: s.id }); refresh(); navigate(`/chat/${c.id}`); } catch (e) { notify((e as Error).message, 'error'); } }}><MessageSquare size={15} />针对资料提问</Button></div></div>
-  <div className="reader-layout"><aside className="reader-toc panel"><h3>内容目录<span>{s.pages} {s.type === 'pdf' ? '页' : '节'}</span></h3>{s.type === 'pdf' && <p className="muted small">已整理 {directory.length} 页正文</p>}<div className="toc-scroll">{directory.map((c, i) => <button key={c.id} className={(s.type === 'pdf' ? current?.page === c.page : current?.id === c.id) ? 'active' : ''} onClick={() => go(c.id)}><span>{String(i + 1).padStart(2, '0')}</span>{s.type === 'pdf' ? `第 ${c.page} 页` : c.heading}</button>)}</div></aside><article ref={paper} className="reading-paper"><div className="paper-caption">{s.ai_pages ? '资料正文 · 含 AI 校对页' : '原文阅读'}<span>{s.filename}</span></div>{s.type === 'pdf' ? <>
+  <div className="reader-toolbar"><div className="reader-progress"><span>阅读进度</span><input type="range" aria-label="阅读进度" min="0" max="100" value={progressValue ?? s.read_progress} onChange={e => setProgressValue(Number(e.target.value))} /><strong>{progressValue ?? s.read_progress}%</strong>{progressValue !== null && <Button variant="secondary" onClick={() => updateProgress(progressValue)}>保存</Button>}</div><div className="button-row">{s.type === 'pdf' && <a className="text-button" href={`/api/sources/${sourceId}/file#page=${(page ? Math.min(targetPage, s.pages) : current?.page) || s.window.first}`} target="_blank" rel="noreferrer">打开完整 PDF</a>}<Button write variant="secondary" disabled={imageOnly} onClick={() => navigate(`/wiki?source=${sourceId}`)}><BookOpen size={15} />整理到 Wiki</Button><Button write variant="secondary" disabled={imageOnly} onClick={() => { setOrganizeError(''); setOrganizeOpen(true); }}><Sparkles size={15} />整理知识点</Button><Button onClick={async () => { try { const c = await post('/api/conversations', { source_id: s.id }); refresh(); navigate(`/chat/${c.id}`); } catch (e) { notify((e as Error).message, 'error'); } }}><MessageSquare size={15} />针对资料提问</Button></div></div>
+  <div className="reader-layout"><aside className="reader-toc panel"><h3>内容目录<span>{s.pages} {s.type === 'pdf' ? '页' : '节'}</span></h3>{s.type === 'pdf' && <p className="muted small">已整理 {directory.length} 页正文</p>}{s.pages > 24 && <form key={chunkId || page || s.window.first} className="reader-page-navigation"
+    onSubmit={event => { event.preventDefault(); go({ page: String(new FormData(event.currentTarget).get('page')) }); }}>
+    <div className="button-row">
+      <Button type="button" variant="secondary" disabled={s.window.first <= 1} onClick={() => go({ page: String(s.window.first - 1) })}>上一组</Button>
+      <Button type="button" variant="secondary" disabled={s.window.last >= s.pages} onClick={() => go({ page: String(s.window.last + 1) })}>下一组</Button>
+    </div>
+    <label>{s.type === 'pdf' ? '页码' : '片段'} <input name="page" type="number" defaultValue={page ? Math.min(targetPage, s.pages) : current?.page || s.window.first} min={1} max={s.pages} required /></label>
+    <button type="submit" className="text-button">跳转</button>
+  </form>}<div className="toc-scroll">{directory.map((c, i) => <button key={c.id} className={(s.type === 'pdf' ? current?.page === c.page : current?.id === c.id) ? 'active' : ''} onClick={() => go({ chunk: c.id })}><span>{String(i + 1).padStart(2, '0')}</span>{s.type === 'pdf' ? `第 ${c.page} 页` : c.heading}</button>)}</div></aside><article ref={paper} className="reading-paper"><div className="paper-caption">{s.ai_pages ? '资料正文 · 含 AI 校对页' : '原文阅读'}<span>{s.filename}</span></div>{s.type === 'pdf' ? <>
     {!historyRange && current?.active === 0 && <section data-reader-chunk={current.id} id={`chunk-${current.id}`} className="text-chunk selected"><h2>历史引用片段 · 第 {current.page} 页</h2><RichText text={current.content} /></section>}
     {displayPages.map((page, index) => {
-      const priorPage = displayPages[index - 1]?.number || 0;
+      const priorPage = displayPages[index - 1]?.number ?? s.window.first - 1;
       const active = current?.active !== 0 && current?.page === page.number;
       const noteChunk = active ? current.id : page.first.id;
       return <Fragment key={page.number}>
-        {priorPage + 1 < page.number && <ImageOnlyPages sourceId={sourceId} first={priorPage + 1} last={page.number - 1} />}
-        <section className={`text-chunk ${active ? 'selected' : ''}`}
+        {priorPage + 1 < page.number && <ImageOnlyPages key={targetPage} sourceId={sourceId} first={priorPage + 1} last={page.number - 1} initialPage={targetPage} />}
+        <section id={`reader-page-${page.number}`} className={`text-chunk ${active ? 'selected' : ''}`}
         onClick={e => { if (window.getSelection()?.isCollapsed === false) return; setSelected((e.target as Element).closest<HTMLElement>('[data-chunk]')?.dataset.chunk || page.first.id); }}>
         <div className="chunk-caption"><h2>{page.first.active === 0 ? '历史引用片段 · ' : ''}第 {page.number} 页</h2><button hidden={!canEdit} className="text-button" onClick={e => { e.stopPropagation(); setSelected(noteChunk); setNote('new'); }}>记笔记<Plus size={13} /></button></div>
         <RichText text={page.text} anchors={page.anchors} />
         <PdfFigures sourceId={sourceId} page={page.number} />
       </section></Fragment>;
     })}
-    {finalTextPage < s.pages && <ImageOnlyPages sourceId={sourceId} first={finalTextPage + 1} last={s.pages} />}
-  </> : s.chunks.map(c => <section key={c.id} data-reader-chunk={c.id} id={`chunk-${c.id}`} className={`text-chunk ${current?.id === c.id ? 'selected' : ''}`} onClick={() => setSelected(c.id)}><div className="chunk-caption"><span>{`片段 ${c.page}`}</span><button hidden={!canEdit} className="text-button" onClick={e => { e.stopPropagation(); setSelected(c.id); setNote('new'); }}>记笔记<Plus size={13} /></button></div><h2>{c.heading}</h2><RichText text={c.content} /></section>)}</article><aside className="reader-side panel"><div className="tabs">{['知识点', '学习笔记'].map(t => <button className={tab === t ? 'active' : ''} onClick={() => setTab(t)} key={t}>{t}<span>{t === '知识点' ? related.length : s.notes.length}</span></button>)}</div>{tab === '知识点' ? <><Button write variant="secondary" className="full" onClick={() => setEditingKnowledge('new')}><Plus size={15} />添加知识点</Button>{related.map(k => <div key={k.id}><button className="reader-knowledge" onClick={() => canEdit ? setEditingKnowledge(k) : navigate(`/knowledge?focus=${k.id}`)}><div><h4>{k.title}</h4><Badge tone={k.draft ? 'orange' : 'mint'}>{k.draft ? '待确认草稿' : k.mastery}</Badge></div><p>{k.summary.slice(0, 130)}</p></button>{links.filter(link => link.knowledge_id === k.id).map(link => <div className="reader-note" key={link.id}>
+    {finalTextPage < s.window.last && <ImageOnlyPages key={targetPage} sourceId={sourceId} first={finalTextPage + 1} last={s.window.last} initialPage={targetPage} />}
+  </> : s.chunks.map(c => <section key={c.id} data-reader-chunk={c.id} id={`chunk-${c.id}`} className={`text-chunk ${current?.id === c.id ? 'selected' : ''}`} onClick={() => setSelected(c.id)}><div id={`reader-page-${c.page}`} className="chunk-caption"><span>{`片段 ${c.page}`}</span><button hidden={!canEdit} className="text-button" onClick={e => { e.stopPropagation(); setSelected(c.id); setNote('new'); }}>记笔记<Plus size={13} /></button></div><h2>{c.heading}</h2><RichText text={c.content} /></section>)}</article><aside className="reader-side panel"><div className="tabs">{['知识点', '学习笔记'].map(t => <button className={tab === t ? 'active' : ''} onClick={() => setTab(t)} key={t}>{t}<span>{t === '知识点' ? related.length : s.notes.length}</span></button>)}</div>{tab === '知识点' ? <><Button write variant="secondary" className="full" onClick={() => setEditingKnowledge('new')}><Plus size={15} />添加知识点</Button>{related.map(k => <div key={k.id}><button className="reader-knowledge" onClick={() => canEdit ? setEditingKnowledge(k) : navigate(`/knowledge?focus=${k.id}`)}><div><h4>{k.title}</h4><Badge tone={k.draft ? 'orange' : 'mint'}>{k.draft ? '待确认草稿' : k.mastery}</Badge></div><p>{k.summary.slice(0, 130)}</p></button>{links.filter(link => link.knowledge_id === k.id).map(link => <div className="reader-note" key={link.id}>
 
       <blockquote className="reader-quote">{link.selection.quote}</blockquote>
       <div className="note-actions"><button className="text-button" onClick={() => showSelection(link.selection)}>查看原文选区</button>{canEdit && <button className="text-button" onClick={() => setUnlink(link)}>解除关联</button>}</div>
-    </div>)}</div>)}{!related.length && !links.length && <div className="subtle-empty">把重要概念整理成知识点，之后可以练习与复习。</div>}</> : <><Button write variant="secondary" className="full" onClick={() => setNote('new')}><Plus size={15} />添加笔记</Button>{s.notes.map(n => <div className="reader-note" key={n.id}><div className="section-heading"><h4>{n.title}</h4><IconButton label={`编辑笔记 ${n.title}`} onClick={() => setNote(n)}><Pencil size={14} /></IconButton></div><RichText text={n.content} />{n.selection && <blockquote className="reader-quote">{n.selection.quote}</blockquote>}<div className="note-actions">{n.selection ? <button className="text-button" onClick={() => showSelection(n.selection!)}>查看原文选区</button> : n.chunk_id && <button className="text-button" onClick={() => go(n.chunk_id!)}>查看来源</button>}<button hidden={!canEdit} className="text-button danger-text" onClick={() => { setDeletingNote(n); }}>删除</button></div></div>)}{!s.notes.length && <div className="subtle-empty">自己的解释、例子和问题，值得被记录。</div>}</>}</aside></div></>}
+    </div>)}</div>)}{!related.length && !links.length && <div className="subtle-empty">把重要概念整理成知识点，之后可以练习与复习。</div>}</> : <><Button write variant="secondary" className="full" onClick={() => setNote('new')}><Plus size={15} />添加笔记</Button>{s.notes.map(n => <div className="reader-note" key={n.id}><div className="section-heading"><h4>{n.title}</h4><IconButton label={`编辑笔记 ${n.title}`} onClick={() => setNote(n)}><Pencil size={14} /></IconButton></div><RichText text={n.content} />{n.selection && <blockquote className="reader-quote">{n.selection.quote}</blockquote>}<div className="note-actions">{n.selection ? <button className="text-button" onClick={() => showSelection(n.selection!)}>查看原文选区</button> : n.chunk_id && <button className="text-button" onClick={() => go({ chunk: n.chunk_id! })}>查看来源</button>}<button hidden={!canEdit} className="text-button danger-text" onClick={() => { setDeletingNote(n); }}>删除</button></div></div>)}{!s.notes.length && <div className="subtle-empty">自己的解释、例子和问题，值得被记录。</div>}</>}</aside></div></>}
   {canEdit && !annotation && !note && s.status === 'ready' && <SelectionToolbar paper={paper} onAction={(type, selection) => { setAnnotation({ type, selection }); setTab(type === 'note' ? '学习笔记' : '知识点'); }} />}
   {annotation?.type === 'note' && <NoteEditor sourceId={sourceId} selection={annotation.selection} onClose={() => setAnnotation(null)} />}
   {annotation?.type === 'link' && <KnowledgeLinkEditor sourceId={sourceId} selection={annotation.selection} knowledge={knowledge || []} onClose={() => setAnnotation(null)} />}

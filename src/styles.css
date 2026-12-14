@@ -175,6 +175,9 @@
 .wiki-system-card small, .wiki-system-card > svg:last-child { color: #737182; }
 .wiki-system-card small { margin-top: 4px; }
 .wiki-system-card:hover, .wiki-system-card:focus-visible { border-color: #b5a5d6; }
+.wiki-system-card[aria-checked="true"] { border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }
+.wiki-system-card:disabled { opacity: .6; cursor: default; }
+.wiki-system-card > .wiki-choice { flex: none; width: 20px; height: 20px; display: inline-grid; }
 
 .wiki-link .system-origin { display: block; margin-top: .2rem; color: var(--muted); font-weight: 400; }
 
@@ -208,3 +211,11 @@
   border-radius: 0;
   overscroll-behavior: contain;
 }
+
+.reader-page-navigation{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:10px 0}
+.reader-page-navigation .button-row{width:100%;gap:6px}
+.reader-page-navigation .button-row button{flex:1;min-width:0;padding-inline:6px;white-space:nowrap}
+.reader-page-navigation label{display:flex;align-items:center;gap:6px;font-size:.85rem}
+.reader-page-navigation input{width:68px;padding:6px}
+.wiki-load-more{display:flex;align-items:center;justify-content:center;gap:12px;margin-top:20px}
+@media(max-width:760px){.reader-toc:has(.reader-page-navigation){max-height:250px}}
