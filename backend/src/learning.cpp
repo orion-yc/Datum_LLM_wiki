@@ -218,9 +218,9 @@ static Obj sourceDetail(Database &db, const QString &id, const QString &chunkId,
   if (readerPage > 0) {
     constexpr int windowSize = 24;
     const int total = s["pages"].toInt();
-    const int anchor = qBound(1, firstAnchor["page"].toInt(readerPage), qMax(1, total));
+    const int anchor = qBound(1, firstAnchor.value("page").toInt(readerPage), qMax(1, total));
     const int first = (anchor - 1) / windowSize * windowSize + 1;
-    const int last = qMin(total, qMax(first + windowSize - 1, lastAnchor["page"].toInt()));
+    const int last = qMin(total, qMax(first + windowSize - 1, lastAnchor.value("page").toInt()));
     sql += " AND page BETWEEN ? AND ?";
     args << first << last;
     s["window"] = Obj{{"first", first}, {"last", last}};

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 export class ApiError extends Error {
   constructor(message: string, public status: number) { super(message); }
@@ -66,13 +66,17 @@ async function readResponse<T>(path: string, response: Response, options: Reques
 export const post = <T = any>(path: string, body?: unknown) => api<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) });
 export const put = <T = any>(path: string, body: unknown) => api<T>(path, { method: 'PUT', body: JSON.stringify(body) });
 export const remove = (path: string) => api(path, { method: 'DELETE' });
-export function useData<T>(path: string | null, revision = 0, poll = 0) {
+export function useData<T>(path: string | null, revision = 0, poll = 0, keepData = false) {
   const [data, setData] = useState<T | null>(null), [error, setError] = useState(''), [loading, setLoading] = useState(true);
+  const previousPath = useRef<string | null>(null);
   useEffect(() => {
+    const samePath = path === previousPath.current;
+    previousPath.current = path;
     if (!path) { setData(null); setLoading(false); return; }
     const controller = new AbortController();
     let timeout: number | undefined;
-    setLoading(true); setError(''); setData(null);
+    setLoading(true); setError('');
+    if (!keepData || !samePath) setData(null);
     const load = async () => {
       try { const result = await api<T>(path, { signal: controller.signal }); if (!controller.signal.aborted) { setData(result); setError(''); } }
       catch (e) { if (!controller.signal.aborted) setError((e as Error).message); }
@@ -85,7 +89,7 @@ export function useData<T>(path: string | null, revision = 0, poll = 0) {
     };
     void load();
     return () => { controller.abort(); clearTimeout(timeout); };
-  }, [path, revision, poll]);
+  }, [path, revision, poll, keepData]);
   return { data, error, loading, setData };
 }
 export function navigate(path: string) { window.location.hash = path; }

@@ -96,24 +96,31 @@ export function Reader({ sourceId, chunkId, from, linkId, page }: {
   }
   const { data: status } = useData<SourceStatus>(`/api/sources/${sourceId}/status`, revision, 3000);
   const [contentRevision, setContentRevision] = useState(0);
-  const { data: s, error, loading } = useData<ReaderDetail>(`/api/sources/${sourceId}?${lookup}`, revision + contentRevision);
+  const readerPath = `/api/sources/${sourceId}?${lookup}`;
+  const { data: s, error, loading } = useData<ReaderDetail>(readerPath, revision + contentRevision, 0, true);
   useEffect(() => {
-    if (!s || !status) return;
+    if (loading || !s || !status || error) return;
     if (status.parse_revision > s.parse_revision || (s.status === 'processing' && status.status !== 'processing'))
       setContentRevision(value => value + 1);
-  }, [s, status]);
+  }, [loading, s, status, error]);
   const { data: knowledge } = useData<Knowledge[]>('/api/knowledge', revision);
   const [tab, setTab] = useState('知识点'), [selected, setSelected] = useState(chunkId || ''), [note, setNote] = useState<Note | 'new' | null>(null), [editingKnowledge, setEditingKnowledge] = useState<Knowledge | 'new' | null>(null), [confirm, setConfirm] = useState(false), [edit, setEdit] = useState(false), [generating, setGenerating] = useState(false), [progressValue, setProgressValue] = useState<number | null>(null);
   const [deletingNote, setDeletingNote] = useState<Note | null>(null);
   useEffect(() => { setSelected(chunkId || ''); }, [chunkId, page]);
+  const scrolledTo = useRef('');
   useEffect(() => {
-    if (loading || !s || historyRange || (!chunkId && !page)) return;
+    if (loading || !s || scrolledTo.current === readerPath) return;
+    if (historyRange || (!chunkId && !page)) {
+      scrolledTo.current = readerPath;
+      return;
+    }
     const timer = setTimeout(() => {
       const id = chunkId ? `chunk-${chunkId}` : `reader-page-${Math.min(targetPage, s.pages)}`;
       document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      scrolledTo.current = readerPath;
     }, 80);
     return () => clearTimeout(timer);
-  }, [chunkId, page, targetPage, loading, s, historyRange]);
+  }, [chunkId, page, targetPage, loading, s, historyRange, readerPath]);
   const [organizeOpen, setOrganizeOpen] = useState(false), [focus, setFocus] = useState(''), [organizeError, setOrganizeError] = useState('');
   async function generate() {
     setGenerating(true); setOrganizeError('');
