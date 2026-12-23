@@ -11,7 +11,8 @@ try {
   const upload = await server.request('/api/sources/upload', { method: 'POST', raw: form });
   const source = await server.ready(upload.data[0].id);
   const wiki = (await server.request('/api/wiki', { method: 'POST', body: { title: '有图的知识页', kind: 'concept',
-    body: '查看原文插图。[1]', citations: [{ chunk_id: source.chunks[0].id, source_id: source.id }], related_ids: [] } })).data;
+    body: '圆形见图 2.3。[1]\n再次参考图 2.3。\n如图所示，方形是红色的。[1]',
+    citations: [{ chunk_id: source.chunks[0].id, source_id: source.id }], related_ids: [] } })).data;
   assert.ok(wiki.id);
 
   browser = await chromium.launch();
@@ -43,9 +44,16 @@ try {
   await page.goto(server.base + '/#/wiki/' + wiki.id);
   const evidence = page.locator('#wiki-evidence-1');
   await evidence.waitFor(); await evidence.scrollIntoViewIfNeeded();
-  assert.equal(requests.length, 0);
+  const article = page.locator('.wiki-question-body');
+  const illustrations = article.locator('.wiki-figures');
+  await assertColor(illustrations.first().locator('img'), 'blue');
+  await assertColor(illustrations.last().locator('img'), 'red');
+  assert.equal(await article.locator('img').count(), 2);
+  assert.match(await illustrations.first().locator('figcaption').innerText(), /图 2.3 · A blue circle/);
+  assert.equal(await evidence.evaluate(el => el.open), false);
+  assert.equal(requests.some(url => /\/original$|\/file$/.test(url)), false);
   await evidence.locator('summary').click();
-  await assertColor(figure(1), 'red');
+  await assertColor(evidence.locator('img'), 'red');
   await page.goto(server.base + '/#/library/' + source.id);
   for (const [n, color] of [[1, 'red'], [2, 'blue']]) {
     const section = page.locator('.reading-paper').getByRole('heading', { name: '第 ' + n + ' 页', exact: true });

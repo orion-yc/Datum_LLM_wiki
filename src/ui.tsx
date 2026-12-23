@@ -55,7 +55,8 @@ export function Confirm({ title, text, onClose, onConfirm, confirmLabel = '确�
 export function SectionTitle({ title, count, action }: { title: string; count?: number; action?: ReactNode }) { return <div className="section-heading"><h2>{title}{count !== undefined && <span className="count">{count}</span>}</h2>{action}</div>; }
 export function LinkArrow({ children, onClick }: { children: ReactNode; onClick: () => void }) { return <button type="button" className="text-button" onClick={onClick}>{children}<ArrowRight size={15} /></button>; }
 export function CheckList({ checked, children, onClick }: { checked: boolean; children: ReactNode; onClick?: () => void }) { return <button type="button" className={`check-row ${checked ? 'checked' : ''}`} onClick={onClick} disabled={!onClick}><span className="checkbox">{checked && <Check size={12} />}</span><span>{children}</span></button>; }
-export function RichText({ text, onCitation, anchors, math = false, onSection }: { onSection?: (offset:number)=>void; text: string; math?: boolean; onCitation?: (number: number) => void; anchors?: { id: string; offset: number }[] }) {
+export function RichText({ text, onCitation, anchors, math = false, onSection, blockRenderer }: { blockRenderer?: () => (text: string) => ReactNode; onSection?: (offset:number)=>void; text: string; math?: boolean; onCitation?: (number: number) => void; anchors?: { id: string; offset: number }[] }) {
+  const afterBlock = blockRenderer?.();
   const formulas = math && !anchors ? prepareMath(text) : null;
   const parts = (formulas?.text ?? text).split(/(```[\s\S]*?```)/g);
   let cursor = 0, nextAnchor = 0, owner = '';
@@ -100,6 +101,7 @@ export function RichText({ text, onCitation, anchors, math = false, onSection }:
       });
     };
     for (let j = 0; j < lines.length; j++) {
+      const firstLine = j;
       const line = lines[j], separator = cells(lines[j + 1] || '');
       if (line.includes('|') && separator.length >= 2 && separator.every(cell => /^:?-{3,}:?$/.test(cell)) && cells(line).length === separator.length) {
         const headings = renderCells(line, starts[j]), rows: ReactNode[][] = [], key = j;
@@ -114,6 +116,10 @@ export function RichText({ text, onCitation, anchors, math = false, onSection }:
           nodes.push(onSection ? <div key={j} className="wiki-rewrite-heading">{heading}<button type="button"
             className="text-button" data-rewrite-control onClick={() => onSection(formulas?.sourceOffset(starts[j]) ?? starts[j])}>重写本节</button></div> : heading);
         }
+      }
+      if (afterBlock) {
+        const extra = afterBlock(lines.slice(firstLine, j + 1).join('\n'));
+        if (extra) nodes.push(<div data-rewrite-control key={`extra-${firstLine}`}>{extra}</div>);
       }
     }
     return nodes;

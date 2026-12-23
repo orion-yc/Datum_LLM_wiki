@@ -22,11 +22,18 @@ export function OriginalPageLink({ href, page }: { href: string; page: number })
   return <a className="text-button pdf-original-link" href={href} target="_blank" rel="noreferrer">查看第 {page} 页整页原图</a>;
 }
 
-export const PdfFigures = memo(function PdfFigures({ sourceId, page, showOriginal = true }: { sourceId: string; page: number; showOriginal?: boolean }) {
+type Illustration = { label: string; index: number; count: number; firstOnPage: boolean };
+export const PdfFigures = memo(function PdfFigures({ sourceId, page, showOriginal = true, illustration }: {
+  sourceId: string;
+  page: number;
+  showOriginal?: boolean;
+  illustration?: Illustration;
+}) {
   const root = useRef<HTMLDivElement>(null);
   const [figures, setFigures] = useState<Figure[]>([]), [error, setError] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const path = `/api/sources/${sourceId}/pdf-figures/${page}`;
+  const query = illustration ? '?illustrations=1' : '';
   useEffect(() => {
     const node = root.current!;
     const controller = new AbortController();
@@ -38,7 +45,7 @@ export const PdfFigures = memo(function PdfFigures({ sourceId, page, showOrigina
       waiting.set(node, async () => {
         started = true;
         try {
-          const result = await api<{ figures: Figure[] }>(path, { signal: controller.signal });
+          const result = await api<{ figures: Figure[] }>(path + query, { signal: controller.signal });
           if (!controller.signal.aborted) setFigures(result.figures.filter(figure => figure.kind === 'figure'));
         } catch { if (!controller.signal.aborted) setError(true); }
       });
@@ -51,12 +58,15 @@ export const PdfFigures = memo(function PdfFigures({ sourceId, page, showOrigina
       observer?.unobserve(node);
       observing.delete(node); waiting.delete(node); controller.abort();
     };
-  }, [path, attempt]);
+  }, [path, query, attempt]);
+  const exact = illustration && illustration.index >= 0 && illustration.count === figures.length;
+  const hideDuplicate = illustration && !illustration.firstOnPage && !exact;
+  const visible = exact ? figures.slice(illustration.index, illustration.index + 1) : figures;
   return <div className="pdf-figures" ref={root} onClick={e => e.stopPropagation()}>
-    {figures.map(({ index }, i) => {
-      const label = `第 ${page} 页插图 ${i + 1}`;
-      return <figure key={index}><a href={`${path}/${index}`} target="_blank" rel="noreferrer">
-        <img src={`${path}/${index}`} alt={label} decoding="async" loading="lazy" onError={() => setError(true)} />
+    {!hideDuplicate && visible.map(({ index }, i) => {
+      const label = exact ? illustration.label : `第 ${page} 页插图 ${i + 1}`;
+      return <figure key={index}><a href={`${path}/${index}${query}`} target="_blank" rel="noreferrer">
+        <img src={`${path}/${index}${query}`} alt={label} decoding="async" loading="lazy" onError={() => setError(true)} />
       </a><figcaption>{label}</figcaption></figure>;
     })}
     {error && <span className="muted small">插图加载失败。<button type="button" className="text-button" onClick={() => setAttempt(a => a + 1)}>重试</button></span>}

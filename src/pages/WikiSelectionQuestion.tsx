@@ -5,6 +5,7 @@ import { MathText } from '../MathText';
 import { api } from '../api';
 import type { WikiPage } from '../types';
 import { Button, ErrorBox, Field, Modal, RichText, useApp } from '../ui';
+import { useWikiFigures } from './WikiFigures';
 import { TextSelectionActions } from './TextSelectionActions';
 
 function formulaAt(node: Node) {
@@ -78,9 +79,10 @@ export default function WikiSelectionQuestion({ page, onCitation, onRewrite, all
 }) {
   const { canEdit, notify } = useApp();
   const paper = useRef<HTMLDivElement>(null);
+  const figures = useWikiFigures(page);
   const [quote, setQuote] = useState('');
   const rewrite = canEdit && page.status === 'draft' ? onRewrite : undefined;
-  return <><div className="wiki-question-body" ref={paper}><RichText math text={page.body || '正文尚未整理'} onCitation={onCitation}
+  return <><div className="wiki-question-body" ref={paper}><RichText math blockRenderer={figures} text={page.body || '正文尚未整理'} onCitation={onCitation}
     onSection={rewrite && (offset => {
       const target = wikiSectionAt(page.body, offset);
       if (target) rewrite(target);

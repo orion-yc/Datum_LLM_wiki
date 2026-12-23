@@ -1,5 +1,6 @@
 #include "pdf_figures.hpp"
 #include <QImageReader>
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -17,6 +18,138 @@ struct Layout {
   bool wholePage = false;
 };
 QCache<QString,Layout> layouts(1024);
+
+// Printed figure numbers identify illustrations across chapter and page boundaries.
+// Keep only caption lines, ignoring prose like "图 1.4 展示了…" and "Fig. 1 shows…".
+struct CaptionIndex {
+  int revision;
+  Arr entries;
+};
+std::mutex captionLock;
+QCache<QString, CaptionIndex> captionCache(24000);
+
+Arr sourceCaptions(Database &db, const Obj &source) {
+  const auto id = str(source,"id");
+  const int revision = source["parse_revision"].toInt();
+  {
+    std::lock_guard lock(captionLock);
+    auto cached = captionCache.object(id);
+    if (cached && cached->revision == revision) return cached->entries;
+  }
+  static const QRegularExpression caption(
+    R"(^[\s　#*_]*(?:图|Figure|Fig\.?)\s*([0-9]{1,4}(?:[.．–—-][0-9]{1,4}){0,2})(?=$|[\s　:：.*_、])([\s　:：.*_、]*)(.*)$)",
+    QRegularExpression::CaseInsensitiveOption);
+  static const QRegularExpression prose(
+    R"(^(?:显示|展示|说明|给出|给出了|描绘|表示|示出|可见|表明|中的?|所示|是|和图|与图|shows?\b|illustrates?\b|depicts?\b))",
+    QRegularExpression::CaseInsensitiveOption);
+  static const QRegularExpression separators("[–—]");
+  Arr entries;
+  QSet<QString> seen;
+  // Read in batches to bound memory for large scanned textbooks.
+  int after = 0;
+  while (after < source["pages"].toInt()) {
+    const auto rows = db.all("SELECT page,content FROM chunks WHERE source_id=? AND active=1 "
+                             "AND page>? AND page<=? AND (instr(content,'图') OR instr(lower(content),'fig')) "
+                             "ORDER BY page,position,id", {id,after,after+64});
+    for (const auto &value : rows) {
+      auto row = value.toObject();
+      const int page = row["page"].toInt();
+      for (const auto &line : str(row,"content").split('\n')) {
+        auto match = caption.match(line);
+        if (!match.hasMatch()) continue;
+        auto number = match.captured(1).replace(separators,"-");
+        number.replace(QChar(0xff0e),'.');
+        const auto separator = match.captured(2);
+        const auto title = match.captured(3).simplified();
+        if (prose.match(title).hasMatch() && !separator.contains(QChar(0x3000))) continue;
+        if (separator.startsWith('.') && !line.trimmed().startsWith("Fig",Qt::CaseInsensitive)) continue;
+        const auto key = QString::number(page) + "/" + number;
+        if (seen.contains(key)) continue;
+        seen.insert(key);
+        entries.append(Obj{{"number",number},{"page",page},{"title",title.left(160)}});
+      }
+    }
+    after += 64;
+  }
+  std::lock_guard lock(captionLock);
+  captionCache.insert(id,new CaptionIndex{revision,entries},qMax(1,int(entries.size())));
+  return entries;
+}
+
+// In image-only books the graphics layer is the entire sheet. Look for tall
+// bands of continuous ink separated by the whitespace between printed lines.
+// Keep horizontal context for side-by-side panels, axes and diagram labels.
+Layout scannedIllustrations(const QByteArray &jpeg) {
+  Layout layout;
+  const auto decoded = QImage::fromData(jpeg,"JPEG");
+  if (decoded.isNull() || decoded.width() > decoded.height() * 3) return layout;
+  const auto image = decoded.scaledToHeight(900,Qt::SmoothTransformation)
+                       .convertToFormat(QImage::Format_Grayscale8);
+  if (image.isNull()) return layout;
+  layout.size = image.size();
+  const int width = image.width(), height = image.height();
+  QList<QRect> bands;
+  QRect band;
+  int peakInk = 0;
+  auto finish = [&] {
+    // Thin, wide diagrams such as a spectrum can be shorter than a text paragraph.
+    const bool wideGraphic = band.height() >= 24 && peakInk > width * .38;
+    if ((band.height() >= 55 || wideGraphic) && band.width() >= width / 8) {
+      if (!bands.isEmpty() && band.top() - bands.last().bottom() < 70)
+        bands.last() |= band;
+      else bands.append(band);
+    }
+    band = {};
+    peakInk = 0;
+  };
+  for (int y = 0; y < height; ++y) {
+    const auto pixels = image.constScanLine(y);
+    int left = width, right = -1, ink = 0;
+    for (int x = width/25; x < width-width/25; ++x) {
+      if (pixels[x] < 175) { left = qMin(left,x); right = x; ++ink; }
+    }
+    if (ink < 2) continue;
+    if (!band.isNull() && y - band.bottom() > 3) finish();
+    peakInk = qMax(peakInk,ink);
+    band |= QRect(left,y,right-left+1,1);
+  }
+  finish();
+  for (const auto &region : bands) {
+    if (region.height() > height * .78) continue;
+    // If text wraps beside a diagram, a clear vertical gutter separates the
+    // column of short printed lines from the continuous strokes of the drawing.
+    QRect bounds = region;
+    if (region.width() > width * .72 && region.height() > 75) {
+      int gap = 0;
+      for (int x = width / 3; x < width * 2 / 3; ++x) {
+        int ink = 0;
+        for (int y = region.top(); y <= region.bottom(); ++y)
+          ink += image.constScanLine(y)[x] < 175;
+        gap = ink == 0 ? gap + 1 : 0;
+        if (gap < width / 40) continue;
+        int leftBlank = 0, rightBlank = 0;
+        for (int y = region.top(); y <= region.bottom(); ++y) {
+          const auto row = image.constScanLine(y);
+          const auto dark = [](uchar value) { return value < 175; };
+          leftBlank += std::none_of(row + region.left(),row + x,dark);
+          rightBlank += std::none_of(row + x,row + region.right() + 1,dark);
+        }
+        if (leftBlank > region.height() * .26 && rightBlank < region.height() * .12)
+          bounds.setLeft(x);
+        if (rightBlank > region.height() * .26 && leftBlank < region.height() * .12)
+          bounds.setRight(x - gap + 1);
+        break;
+      }
+    }
+    auto crop = bounds.adjusted(bounds.left() == region.left() ? -24 : -6,-10,
+                                bounds.right() == region.right() ? 24 : 6,8);
+    if (region.height() < 55) crop.adjust(0,-18,0,0);
+    crop = crop.intersected(image.rect());
+    layout.rectangles.append(crop);
+  }
+  if (layout.rectangles.size() > 6) layout.rectangles.clear();
+  return layout;
+}
 
 QByteArray execute(const QString &program, const QStringList &args, const QString &dir) {
   QProcess p;
@@ -116,6 +249,10 @@ QByteArray original(const QString &key, const QString &pdf, const QString &page,
 }
 
 void clearPdfFigureCache(const QString &id) {
+  {
+    std::lock_guard lock(captionLock);
+    captionCache.remove(id);
+  }
   std::lock_guard lock(renderLock);
   for (const auto &key : originals.keys()) if (key.startsWith(id + '/')) originals.remove(key);
   for (const auto &key : layouts.keys()) if (key.startsWith(id + '/')) layouts.remove(key);
@@ -127,6 +264,10 @@ bool pdfFigureRoutes(Context &c) {
   require(c.method("GET") && (p.size()==5 || p.size()==6),404,"原图地址无效。");
   const auto src = c.db.must("sources",p[2]);
   require(str(src,"type")=="pdf",400,"仅 PDF 资料支持原图。");
+  if (p.size()==5 && p[4]=="captions") {
+    c.json(sourceCaptions(c.db,src));
+    return true;
+  }
   bool ok;
   int page = p[4].toInt(&ok);
   require(ok && page>0 && page<=src["pages"].toInt() && p[4]==QString::number(page),404,"PDF 页码不存在。");
@@ -151,6 +292,15 @@ bool pdfFigureRoutes(Context &c) {
       layout = result.get();
       layouts.insert(key,result.release());
     }
+    if (layout->wholePage && c.req.get_param_value("illustrations") == "1") {
+      const auto scanKey = key + "/illustrations";
+      layout = layouts.object(scanKey);
+      if (!layout) {
+        auto scan = scannedIllustrations(original(key,pdf,p[4],temp.path()));
+        layout = new Layout(std::move(scan));
+        layouts.insert(scanKey,layout);
+      }
+    }
     int count = layout->wholePage ? 1 : int(layout->rectangles.size());
     if (p.size()==5) {
       Arr figures;
@@ -170,6 +320,8 @@ bool pdfFigureRoutes(Context &c) {
     auto region = layout->rectangles[index];
     double sx=double(img.width())/layout->size.width(), sy=double(img.height())/layout->size.height();
     // Crop only when the graphics layer and final rendered page share the same orientation.
+    if (c.req.get_param_value("illustrations") == "1")
+      require(qAbs(sx/sy-1) < .02,422,"插图方向无法确认，请查看整页原图。");
     if (qAbs(sx/sy-1) < .02) {
       QRectF projected(region.x()*sx,region.y()*sy,region.width()*sx,region.height()*sy);
       QByteArray crop;

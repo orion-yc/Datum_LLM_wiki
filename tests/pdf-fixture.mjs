@@ -49,6 +49,7 @@ export async function illustratedPdf() {
   const vector = pdf.addPage([400, 600]);
   vector.drawText('A diagram made of vector paths.', { x: 36, y: 520, size: 14 });
   vector.drawCircle({ x: 200, y: 300, size: 65, color: rgb(0, 0.2, 0.95) });
+  vector.drawText('Figure 2.3: A blue circle', { x: 110, y: 192, size: 12 });
   pdf.addPage([400, 600]).drawImage(red, { x: 0, y: 0, width: 400, height: 600 });
   pdf.addPage([400, 600]).drawText('A page containing plain text only.', { x: 36, y: 520, size: 14 });
   return pdf.save();
